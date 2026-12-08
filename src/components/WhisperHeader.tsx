@@ -1,15 +1,18 @@
 import React from 'react';
 import { api } from '../lib/api';
+import { formatCountdownBadge, getLiveUntilRemainingMs } from '../lib/live';
 import { EngramMark, MsAdd, MsClose, MsExpandMore, MsPushPin } from './Icons';
 
 interface WhisperHeaderProps {
   title: string;
   live: boolean;
+  liveUntil: string | null;
+  nowMs: number;
   pinnedOnTop: boolean;
   pendingProposals: number;
   switcherOpen: boolean;
   onToggleSwitcher: () => void;
-  onToggleLive: () => void;
+  onToggleLive: (ephemeral?: boolean) => void;
   onTogglePin: () => void;
   onNewNote: () => void;
   onHide: () => void;
@@ -18,6 +21,8 @@ interface WhisperHeaderProps {
 export const WhisperHeader: React.FC<WhisperHeaderProps> = ({
   title,
   live,
+  liveUntil,
+  nowMs,
   pinnedOnTop,
   pendingProposals,
   switcherOpen,
@@ -27,12 +32,23 @@ export const WhisperHeader: React.FC<WhisperHeaderProps> = ({
   onNewNote,
   onHide,
 }) => {
+  const remainingMs = !live ? getLiveUntilRemainingMs(liveUntil, nowMs) : 0;
+  const ephemeralActive = remainingMs > 0;
+  const effectiveLive = live || ephemeralActive;
+  const countdownLabel = ephemeralActive ? formatCountdownBadge(remainingMs) : null;
+
   const handleMouseDown = (e: React.MouseEvent<HTMLElement>) => {
     if (e.button !== 0) return;
     const target = e.target as HTMLElement;
     if (target.closest('button, input, a')) return;
     void api.startWindowDrag();
   };
+
+  const liveTooltip = live
+    ? 'Live: readable by Antigravity over MCP (Click for Local · Shift-click for 15m Live · Ctrl+Shift+L)'
+    : ephemeralActive
+      ? `Live for ${countdownLabel}: auto-reverts to Local (Click for Local · Shift-click to reset 15m)`
+      : 'Local: private scratch hidden from Antigravity (Click for Live · Shift-click for 15m Live)';
 
   return (
     <header
@@ -88,28 +104,54 @@ export const WhisperHeader: React.FC<WhisperHeaderProps> = ({
       <div className="flex items-center gap-1 shrink-0">
         <button
           type="button"
-          onClick={onToggleLive}
-          data-morphed={live ? 'false' : 'true'}
-          title={
-            live
-              ? 'Live: readable by Antigravity over MCP (Ctrl+Shift+L to make local)'
-              : 'Local: private scratch hidden from Antigravity (Ctrl+Shift+L to share live)'
-          }
+          onClick={(e) => onToggleLive(e.shiftKey)}
+          data-morphed={effectiveLive ? 'false' : 'true'}
+          title={liveTooltip}
           className="m3-chip flex items-center gap-1.5 px-2.5 h-[26px] text-[11.5px] font-medium"
           style={{
-            background: live ? 'var(--g-green-container)' : 'var(--md-surface-container)',
-            color: live ? 'var(--g-green-ink)' : 'var(--md-on-surface-muted)',
-            borderColor: live ? 'var(--g-green-outline)' : 'var(--md-outline-variant)',
+            background: effectiveLive ? 'var(--g-green-container)' : 'var(--md-surface-container)',
+            color: effectiveLive ? 'var(--g-green-ink)' : 'var(--md-on-surface-muted)',
+            borderColor: effectiveLive ? 'var(--g-green-outline)' : 'var(--md-outline-variant)',
           }}
         >
           <span
-            className={`w-[6.5px] h-[6.5px] rounded-full ${live ? 'live-dot-pulse' : ''}`}
+            className={`w-[6.5px] h-[6.5px] rounded-full ${effectiveLive ? 'live-dot-pulse' : ''}`}
             style={{
-              background: live ? 'var(--g-green)' : 'var(--md-on-surface-subtle)',
+              background: effectiveLive ? 'var(--g-green)' : 'var(--md-on-surface-subtle)',
             }}
           />
-          <span>{live ? 'Live' : 'Local'}</span>
+          <span>{effectiveLive ? 'Live' : 'Local'}</span>
+          {countdownLabel && (
+            <span
+              className="text-[10px] font-semibold px-1 py-[0.5px] rounded-full leading-none"
+              style={{
+                fontFamily: 'var(--font-mono)',
+                background: 'var(--md-surface)',
+                color: 'var(--g-green-ink)',
+              }}
+            >
+              {countdownLabel}
+            </span>
+          )}
         </button>
+
+        {!effectiveLive && (
+          <button
+            type="button"
+            onClick={() => onToggleLive(true)}
+            title="Share this note Live for 15 minutes (auto-reverts to Local)"
+            aria-label="Share Live for 15 minutes"
+            className="m3-chip px-1.5 h-[26px] text-[10.5px] font-medium"
+            style={{
+              fontFamily: 'var(--font-mono)',
+              background: 'transparent',
+              color: 'var(--md-on-surface-muted)',
+              borderColor: 'var(--md-outline-variant)',
+            }}
+          >
+            15m
+          </button>
+        )}
 
         <button
           type="button"

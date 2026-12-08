@@ -1,4 +1,9 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  formatCountdownBadge,
+  getLiveUntilRemainingMs,
+  isEffectivelyLive,
+} from '../lib/live';
 import type { NoteSummary } from '../types';
 import { MsAdd, MsDelete, MsSearch } from './Icons';
 
@@ -7,6 +12,7 @@ interface NoteSwitcherProps {
   activeId: string | null;
   activeWorkspace: string | null;
   notes: NoteSummary[];
+  nowMs: number;
   query: string;
   liveOnly: boolean;
   onQueryChange: (q: string) => void;
@@ -22,6 +28,7 @@ export const NoteSwitcher: React.FC<NoteSwitcherProps> = ({
   activeId,
   activeWorkspace,
   notes,
+  nowMs,
   query,
   liveOnly,
   onQueryChange,
@@ -108,6 +115,8 @@ export const NoteSwitcher: React.FC<NoteSwitcherProps> = ({
     const isFocused = flatIdx === selectedIndex;
     const isActive = note.id === activeId;
     const isConfirming = confirmDeleteId === note.id;
+    const effectiveLive = isEffectivelyLive(note, nowMs);
+    const remainingMs = !note.live ? getLiveUntilRemainingMs(note.liveUntil, nowMs) : 0;
 
     return (
       <div
@@ -128,9 +137,15 @@ export const NoteSwitcher: React.FC<NoteSwitcherProps> = ({
             <span
               className="w-[7px] h-[7px] rounded-full shrink-0"
               style={{
-                background: note.live ? 'var(--g-green)' : 'var(--md-on-surface-subtle)',
+                background: effectiveLive ? 'var(--g-green)' : 'var(--md-on-surface-subtle)',
               }}
-              title={note.live ? 'Live' : 'Local'}
+              title={
+                note.live
+                  ? 'Live'
+                  : remainingMs > 0
+                    ? `Live (${formatCountdownBadge(remainingMs)})`
+                    : 'Local'
+              }
             />
             <span
               className="text-[13px] truncate"
@@ -141,6 +156,18 @@ export const NoteSwitcher: React.FC<NoteSwitcherProps> = ({
             >
               {note.title || 'Untitled'}
             </span>
+            {remainingMs > 0 && (
+              <span
+                className="px-1.5 py-[0.5px] rounded-full text-[9.5px] font-semibold shrink-0"
+                style={{
+                  fontFamily: 'var(--font-mono)',
+                  background: 'var(--g-green-container)',
+                  color: 'var(--g-green-ink)',
+                }}
+              >
+                {formatCountdownBadge(remainingMs)}
+              </span>
+            )}
             {note.pendingProposals > 0 && (
               <span
                 className="px-1.5 py-[0.5px] rounded-full text-[10px] font-semibold shrink-0"

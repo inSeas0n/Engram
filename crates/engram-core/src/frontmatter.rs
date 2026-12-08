@@ -1,73 +1,105 @@
-use crate::types::NoteMeta;
+use crate::types::{parse_rfc3339_utc, NoteMeta};
+use std::collections::HashSet;
 
 /// Parse a Markdown document with optional minimal YAML frontmatter.
+/// Fails CLOSED (`live: false`, `live_until: None`) on missing, unclosed, or malformed frontmatter.
 pub fn parse_markdown(raw: &str, fallback_id: &str, fallback_ts: &str) -> (NoteMeta, String) {
-    let normalized = raw.replace("\r\n", "\n");
-    if let Some(rest) = normalized.strip_prefix("---\n") {
-        if let Some(end_idx) = rest.find("\n---\n").or_else(|| {
-            if rest.ends_with("\n---") {
-                Some(rest.len() - 4)
-            } else {
-                None
+    let without_bom = raw.trim_start_matches('\u{FEFF}');
+    let normalized = without_bom.replace("\r\n", "\n").replace('\r', "\n");
+
+    if let Some((header, body_raw)) = split_frontmatter(&normalized) {
+        let body = body_raw.trim_start_matches('\n').to_string();
+
+        let mut id = fallback_id.to_string();
+        let mut live = false;
+        let mut live_until: Option<String> = None;
+        let mut workspace: Option<String> = None;
+        let mut pinned = false;
+        let mut created = fallback_ts.to_string();
+        let mut updated = fallback_ts.to_string();
+        let mut malformed = false;
+        let mut seen_keys: HashSet<&str> = HashSet::new();
+
+        for line in header.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
             }
-        }) {
-            let header = &rest[..end_idx];
-            let body_start = if rest[end_idx..].starts_with("\n---\n") {
-                end_idx + 5
-            } else {
-                end_idx + 4
-            };
-            let body = rest[body_start..].trim_start_matches('\n').to_string();
-
-            let mut id = fallback_id.to_string();
-            let mut live = true;
-            let mut workspace: Option<String> = None;
-            let mut pinned = false;
-            let mut created = fallback_ts.to_string();
-            let mut updated = fallback_ts.to_string();
-
-            for line in header.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') {
+            // Indented lines belong to nested YAML maps, sequences, or block scalars (`|` / `>`).
+            // Never strip indentation and treat them as top-level keys (`live`, `live_until`, `id`).
+            if line.starts_with(' ') || line.starts_with('\t') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim();
+                if key.is_empty() {
+                    malformed = true;
                     continue;
                 }
-                if let Some((k, v)) = trimmed.split_once(':') {
-                    let key = k.trim();
-                    let val = unquote_yaml(v.trim());
-                    match key {
-                        "id" if !val.is_empty() => id = val,
-                        "live" => live = parse_bool(&val, true),
-                        "pinned" => pinned = parse_bool(&val, false),
-                        "workspace" => {
-                            if !val.is_empty() && val != "null" && val != "~" {
-                                workspace = Some(val);
-                            }
-                        }
-                        "created" if !val.is_empty() => created = val,
-                        "updated" if !val.is_empty() => updated = val,
-                        _ => {}
-                    }
+                if !seen_keys.insert(key) {
+                    // Duplicate top-level key in YAML frontmatter -> fail closed.
+                    malformed = true;
+                    continue;
                 }
+                let raw_val = v.trim();
+                let Some(val) = unquote_yaml_checked(raw_val) else {
+                    malformed = true;
+                    continue;
+                };
+                match key {
+                    "id" if !val.is_empty() => id = val,
+                    "live" => live = parse_bool(&val, false),
+                    "live_until" | "liveUntil" => {
+                        if !val.is_empty() && val != "null" && val != "~" {
+                            if parse_rfc3339_utc(&val).is_some() {
+                                live_until = Some(val);
+                            } else {
+                                live_until = None;
+                            }
+                        } else {
+                            live_until = None;
+                        }
+                    }
+                    "pinned" => pinned = parse_bool(&val, false),
+                    "workspace" => {
+                        if !val.is_empty() && val != "null" && val != "~" {
+                            workspace = Some(val);
+                        }
+                    }
+                    "created" if !val.is_empty() => created = val,
+                    "updated" if !val.is_empty() => updated = val,
+                    _ => {}
+                }
+            } else {
+                // Non-indented line without key:value separator means corrupted frontmatter -> fail closed.
+                malformed = true;
             }
-
-            return (
-                NoteMeta {
-                    id,
-                    live,
-                    workspace,
-                    pinned,
-                    created,
-                    updated,
-                },
-                body,
-            );
         }
+
+        if malformed {
+            live = false;
+            live_until = None;
+        }
+
+        return (
+            NoteMeta {
+                id,
+                live,
+                live_until,
+                workspace,
+                pinned,
+                created,
+                updated,
+            },
+            body,
+        );
     }
 
     (
         NoteMeta {
             id: fallback_id.to_string(),
-            live: true,
+            live: false,
+            live_until: None,
             workspace: None,
             pinned: false,
             created: fallback_ts.to_string(),
@@ -77,12 +109,54 @@ pub fn parse_markdown(raw: &str, fallback_id: &str, fallback_ts: &str) -> (NoteM
     )
 }
 
+fn split_frontmatter(normalized: &str) -> Option<(&str, &str)> {
+    let (first_line, after_first) = match normalized.find('\n') {
+        Some(idx) => (&normalized[..idx], &normalized[idx + 1..]),
+        None => return None,
+    };
+    if first_line.trim_end_matches([' ', '\t']) != "---" {
+        return None;
+    }
+
+    let mut offset = 0usize;
+    while offset <= after_first.len() {
+        let rem = &after_first[offset..];
+        let (line, next_offset) = match rem.find('\n') {
+            Some(rel) => (&rem[..rel], offset + rel + 1),
+            None => (rem, after_first.len() + 1),
+        };
+        if line.trim_end_matches([' ', '\t']) == "---" {
+            let header = &after_first[..offset];
+            let body = if next_offset <= after_first.len() {
+                &after_first[next_offset..]
+            } else {
+                ""
+            };
+            return Some((header, body));
+        }
+        if next_offset > after_first.len() {
+            break;
+        }
+        offset = next_offset;
+    }
+
+    None
+}
+
 /// Serialize metadata + Markdown body cleanly with stable YAML frontmatter.
 pub fn serialize_markdown(meta: &NoteMeta, body: &str) -> String {
-    let mut out = String::with_capacity(body.len() + 192);
+    let mut out = String::with_capacity(body.len() + 224);
     out.push_str("---\n");
     out.push_str(&format!("id: {}\n", quote_yaml(&meta.id)));
     out.push_str(&format!("live: {}\n", meta.live));
+    if let Some(until) = meta
+        .live_until
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && parse_rfc3339_utc(s).is_some())
+    {
+        out.push_str(&format!("live_until: {}\n", quote_yaml(until)));
+    }
     if let Some(ws) = meta
         .workspace
         .as_deref()
@@ -95,7 +169,7 @@ pub fn serialize_markdown(meta: &NoteMeta, body: &str) -> String {
     out.push_str(&format!("created: {}\n", quote_yaml(&meta.created)));
     out.push_str(&format!("updated: {}\n", quote_yaml(&meta.updated)));
     out.push_str("---\n\n");
-    let clean_body = body.replace("\r\n", "\n");
+    let clean_body = body.replace("\r\n", "\n").replace('\r', "\n");
     out.push_str(clean_body.trim_start_matches('\n'));
     if !out.ends_with('\n') {
         out.push('\n');
@@ -256,17 +330,46 @@ fn parse_bool(val: &str, default: bool) -> bool {
     }
 }
 
-fn unquote_yaml(raw: &str) -> String {
-    if raw.len() >= 2
-        && ((raw.starts_with('"') && raw.ends_with('"'))
-            || (raw.starts_with('\'') && raw.ends_with('\'')))
-    {
-        raw[1..raw.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-    } else {
-        raw.to_string()
+/// Single-pass YAML scalar unquoting. Returns `None` on malformed unclosed quotes.
+fn unquote_yaml_checked(raw: &str) -> Option<String> {
+    if let Some(rest) = raw.strip_prefix('"') {
+        let inner = rest.strip_suffix('"')?;
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                match chars.next() {
+                    Some('\\') => out.push('\\'),
+                    Some('"') => out.push('"'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('0') => out.push('\0'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    // Trailing unescaped backslash inside `"..."` means closing quote was escaped -> malformed
+                    None => return None,
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return Some(out);
     }
+
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let inner = rest.strip_suffix('\'')?;
+        return Some(inner.replace("''", "'"));
+    }
+
+    Some(raw.to_string())
+}
+
+#[cfg(test)]
+fn unquote_yaml(raw: &str) -> String {
+    unquote_yaml_checked(raw).unwrap_or_else(|| raw.to_string())
 }
 
 fn quote_yaml(raw: &str) -> String {
@@ -275,11 +378,31 @@ fn quote_yaml(raw: &str) -> String {
         || raw.contains('#')
         || raw.contains('"')
         || raw.contains('\'')
+        || raw.contains('\\')
         || raw.contains('\n')
+        || raw.contains('\r')
+        || raw.contains('\t')
         || raw.starts_with(' ')
-        || raw.ends_with(' ');
+        || raw.ends_with(' ')
+        || matches!(
+            raw.chars().next(),
+            Some('-' | '?' | '[' | ']' | '{' | '}' | ',' | '&' | '*' | '!' | '|' | '>' | '%' | '@' | '`')
+        );
     if needs_quotes {
-        format!("\"{}\"", raw.replace('\\', "\\\\").replace('"', "\\\""))
+        let mut out = String::with_capacity(raw.len() + 8);
+        out.push('"');
+        for c in raw.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                other => out.push(other),
+            }
+        }
+        out.push('"');
+        out
     } else {
         raw.to_string()
     }
@@ -294,6 +417,7 @@ mod tests {
         let meta = NoteMeta {
             id: "note-1".into(),
             live: true,
+            live_until: Some("2026-12-08T12:15:00Z".into()),
             workspace: Some("engram".into()),
             pinned: false,
             created: "2026-12-01T10:00:00Z".into(),
@@ -304,6 +428,135 @@ mod tests {
         let (parsed_meta, parsed_body) = parse_markdown(&serialized, "fallback", "ts");
         assert_eq!(parsed_meta, meta);
         assert_eq!(parsed_body.trim(), body.trim());
+    }
+
+    #[test]
+    fn bom_and_trailing_fence_whitespace_fail_closed_privacy() {
+        let bom_private = "\u{FEFF}---  \nid: priv-bom\nlive: false\n--- \t\n\n# Secret BOM\n";
+        let (meta, body) = parse_markdown(bom_private, "priv-bom", "2026-12-08T00:00:00Z");
+        assert_eq!(meta.id, "priv-bom");
+        assert!(!meta.live);
+        assert!(meta.live_until.is_none());
+        assert_eq!(body.trim(), "# Secret BOM");
+
+        // Missing frontmatter MUST fail CLOSED (live: false)
+        let raw_no_fm = "# Plain note without frontmatter\nSecret text";
+        let (meta_no_fm, _) = parse_markdown(raw_no_fm, "plain", "2026-12-08T00:00:00Z");
+        assert!(!meta_no_fm.live);
+        assert!(meta_no_fm.live_until.is_none());
+
+        // Unclosed frontmatter MUST fail CLOSED (live: false)
+        let unclosed = "---\nid: unclosed\nlive: true\n# Body without closing fence\n";
+        let (meta_unclosed, _) = parse_markdown(unclosed, "unclosed", "2026-12-08T00:00:00Z");
+        assert!(!meta_unclosed.live);
+        assert!(meta_unclosed.live_until.is_none());
+
+        // Frontmatter omitting live MUST fail CLOSED (live: false)
+        let missing_live = "---\nid: omit-live\nworkspace: foo\n---\n# Body\n";
+        let (meta_missing_live, _) = parse_markdown(missing_live, "omit-live", "2026-12-08T00:00:00Z");
+        assert!(!meta_missing_live.live);
+
+        // Unparseable frontmatter line MUST fail CLOSED (live: false)
+        let corrupted = "---\nid: bad\nlive: true\nlive_until: \"2099-01-01T00:00:00Z\"\nCORRUPT LINE NO COLON\n---\n# Body\n";
+        let (meta_corrupt, _) = parse_markdown(corrupted, "bad", "2026-12-08T00:00:00Z");
+        assert!(!meta_corrupt.live);
+        assert!(meta_corrupt.live_until.is_none());
+
+        // Unparseable boolean MUST fail CLOSED (live: false)
+        let bad_bool = "---\nid: badbool\nlive: maybe\n---\n# Body\n";
+        let (meta_bad_bool, _) = parse_markdown(bad_bool, "badbool", "2026-12-08T00:00:00Z");
+        assert!(!meta_bad_bool.live);
+    }
+
+    #[test]
+    fn indented_yaml_lines_and_duplicate_keys_cannot_overwrite_live_false() {
+        // Block scalar with indented `live: true` and `live_until:` MUST NOT flip private note to Live.
+        let block_scalar = concat!(
+            "---\n",
+            "id: secret\n",
+            "live: false\n",
+            "notes: |\n",
+            "  live: true\n",
+            "  live_until: \"2099-01-01T00:00:00Z\"\n",
+            "---\n",
+            "\n# Private Secret\n",
+        );
+        let (meta_bs, body_bs) = parse_markdown(block_scalar, "secret", "2026-12-08T00:00:00Z");
+        assert_eq!(meta_bs.id, "secret");
+        assert!(!meta_bs.live, "indented block scalar line must not set live=true");
+        assert!(
+            meta_bs.live_until.is_none(),
+            "indented block scalar line must not set live_until"
+        );
+        assert_eq!(body_bs.trim(), "# Private Secret");
+
+        // Nested YAML mapping and tab-indented lines MUST NOT overwrite top-level keys
+        let nested_map = concat!(
+            "---\n",
+            "id: nested_priv\n",
+            "live: false\n",
+            "nested:\n",
+            "  live: true\n",
+            "\tlive_until: \"2099-01-01T00:00:00Z\"\n",
+            "  id: hijacked\n",
+            "---\n",
+            "# Still Private\n",
+        );
+        let (meta_nested, _) = parse_markdown(nested_map, "nested_priv", "2026-12-08T00:00:00Z");
+        assert_eq!(meta_nested.id, "nested_priv");
+        assert!(!meta_nested.live);
+        assert!(meta_nested.live_until.is_none());
+
+        // Indented `live: true` with no top-level `live` fails CLOSED
+        let indented_only = "---\nid: ind_only\n  live: true\n---\n# Body\n";
+        let (meta_ind, _) = parse_markdown(indented_only, "ind_only", "2026-12-08T00:00:00Z");
+        assert!(!meta_ind.live);
+
+        // Duplicate top-level `live` key fails CLOSED
+        let dup_key = "---\nid: dup\nlive: false\nlive: true\n---\n# Body\n";
+        let (meta_dup, _) = parse_markdown(dup_key, "dup", "2026-12-08T00:00:00Z");
+        assert!(!meta_dup.live);
+        assert!(meta_dup.live_until.is_none());
+    }
+
+    #[test]
+    fn yaml_escape_and_multiline_roundtrip() {
+        // Specifically tests `"foo\\"` -> `foo\` (not `foo"`)
+        assert_eq!(unquote_yaml("\"foo\\\\\""), "foo\\");
+        assert_eq!(unquote_yaml("\"foo\\\\\\\"bar\""), "foo\\\"bar");
+        assert_eq!(unquote_yaml("\"line1\\nline2\\r\\ttab\""), "line1\nline2\r\ttab");
+
+        let cases = [
+            "foo\\",
+            "foo\\\"bar",
+            "line1\nline2",
+            "multi\r\nline\twith: \"quotes\" and \\backslash\\",
+            "  padded  ",
+            "plain-workspace",
+        ];
+        for sample in cases {
+            let quoted = quote_yaml(sample);
+            assert!(
+                !quoted.contains('\n') && !quoted.contains('\r'),
+                "quoted YAML must stay single-line for {sample:?}: got {quoted:?}"
+            );
+            let unquoted = unquote_yaml_checked(&quoted).expect("must unquote cleanly");
+            assert_eq!(unquoted, sample, "roundtrip failed for {sample:?}");
+        }
+
+        // Full frontmatter roundtrip with multiline + trailing backslash workspace
+        let meta = NoteMeta {
+            id: "ws-escape".into(),
+            live: true,
+            live_until: None,
+            workspace: Some("path\\tail\\\nline2".into()),
+            pinned: true,
+            created: "2026-12-01T10:00:00Z".into(),
+            updated: "2026-12-01T10:05:00Z".into(),
+        };
+        let raw = serialize_markdown(&meta, "# Escape check\n");
+        let (parsed, _) = parse_markdown(&raw, "ws-escape", "ts");
+        assert_eq!(parsed, meta);
     }
 
     #[test]

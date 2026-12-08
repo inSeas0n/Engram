@@ -1,4 +1,9 @@
 import type { Note, NoteSummary, Proposal, UpdateNotePatch, VaultInfo } from '../types';
+import {
+  computeEphemeralLiveUntilIso,
+  EPHEMERAL_LIVE_MINUTES,
+  isEffectivelyLive,
+} from './live';
 
 declare global {
   interface Window {
@@ -30,6 +35,7 @@ Keep warm memory under **128 MiB** while streaming \`Sq8Mrl256\` vectors over th
 > Flip **Live** on so Antigravity reads this scratchpad directly over MCP.
 `,
     live: true,
+    liveUntil: null,
     workspace: 'hippo',
     pinned: false,
     created: new Date(Date.now() - 420_000).toISOString(),
@@ -45,6 +51,7 @@ Keep warm memory under **128 MiB** while streaming \`Sq8Mrl256\` vectors over th
 Bare external git shadow repo under \`%LOCALAPPDATA%\\cortex\\shadows\`. Never mutate host \`.git/\`.
 `,
     live: true,
+    liveUntil: null,
     workspace: 'cortex',
     pinned: false,
     created: new Date(Date.now() - 7_200_000).toISOString(),
@@ -60,6 +67,7 @@ Bare external git shadow repo under \`%LOCALAPPDATA%\\cortex\\shadows\`. Never m
 Move Fan 1 off controller hub onto motherboard \`SYS_FAN\` header.
 `,
     live: false,
+    liveUntil: null,
     workspace: null,
     pinned: false,
     created: new Date(Date.now() - 86_400_000).toISOString(),
@@ -96,7 +104,7 @@ export const api = {
       return {
         vaultDir: '~/.antigravity/notes',
         totalCount: mockNotes.length,
-        liveCount: mockNotes.filter((n) => n.live).length,
+        liveCount: mockNotes.filter((n) => isEffectivelyLive(n)).length,
         hotkey: 'Alt+Shift+N',
       };
     }
@@ -106,7 +114,7 @@ export const api = {
   async listNotes(workspace?: string | null, liveOnly = false): Promise<NoteSummary[]> {
     if (!isTauriRuntime()) {
       return mockNotes
-        .filter((n) => (!liveOnly || n.live) && (!workspace || n.workspace === workspace))
+        .filter((n) => (!liveOnly || isEffectivelyLive(n)) && (!workspace || n.workspace === workspace))
         .map((n) => ({
           id: n.id,
           title: n.title,
@@ -114,11 +122,12 @@ export const api = {
             .split('\n')
             .slice(1)
             .join(' ')
-            .replace(/[#*`>\-\[\]]/g, '')
+            .replace(/[#*`>[\]-]/g, '')
             .replace(/\s+/g, ' ')
             .trim()
             .slice(0, 100),
           live: n.live,
+          liveUntil: n.liveUntil,
           workspace: n.workspace,
           pinned: n.pinned,
           created: n.created,
@@ -154,6 +163,7 @@ export const api = {
         title: 'Untitled',
         body,
         live,
+        liveUntil: null,
         workspace: workspace ?? null,
         pinned: false,
         created: now,
@@ -173,12 +183,23 @@ export const api = {
       if (!target) throw new Error('Note not found');
       if (patch.body !== undefined) target.body = patch.body;
       if (patch.live !== undefined) target.live = patch.live;
+      if (patch.liveUntil !== undefined) target.liveUntil = patch.liveUntil;
       if (patch.workspace !== undefined) target.workspace = patch.workspace;
       if (patch.pinned !== undefined) target.pinned = patch.pinned;
       target.updated = new Date().toISOString();
       return { ...target };
     }
     return tauriInvoke<Note>('update_note', { id, patch });
+  },
+
+  async setEphemeralLive(id: string, minutes = EPHEMERAL_LIVE_MINUTES): Promise<Note> {
+    if (!isTauriRuntime()) {
+      return api.updateNote(id, {
+        live: false,
+        liveUntil: computeEphemeralLiveUntilIso(Date.now(), minutes),
+      });
+    }
+    return tauriInvoke<Note>('set_ephemeral_live', { id, minutes });
   },
 
   async deleteNote(id: string): Promise<void> {

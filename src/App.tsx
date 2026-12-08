@@ -1,6 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, isTauriRuntime } from './lib/api';
+import {
+  EPHEMERAL_LIVE_MINUTES,
+  getLiveUntilRemainingMs,
+  isEffectivelyLive,
+  isEphemeralLive,
+} from './lib/live';
 import { deriveTitleFromMarkdown } from './lib/markdown';
+import { NoteSaveQueue } from './lib/saveQueue';
 import type { Note, NoteSummary, Proposal, ReadingPrefs, ThemeMode } from './types';
 import { WhisperHeader } from './components/WhisperHeader';
 import { MarkdownEditor } from './components/MarkdownEditor';
@@ -64,6 +71,7 @@ export default function App() {
   const [zenMode, setZenMode] = useState(initialState === 'zen');
   const [windowFocused, setWindowFocused] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     const previewTheme = preview?.get('theme');
@@ -79,8 +87,13 @@ export default function App() {
   const activeNoteIdRef = useRef<string | null>(null);
   activeNoteIdRef.current = activeNote?.id ?? null;
 
-  const saveTimerRef = useRef<number | null>(null);
-  const pendingBodyRef = useRef<{ id: string; body: string } | null>(null);
+  const searchQueryRef = useRef(searchQuery);
+  searchQueryRef.current = searchQuery;
+
+  const liveOnlyFilterRef = useRef(liveOnlyFilter);
+  liveOnlyFilterRef.current = liveOnlyFilter;
+
+  const saveQueueRef = useRef<NoteSaveQueue | null>(null);
 
   // Sync Material 3 Light / Dark theme with OS or explicit choice
   useEffect(() => {
@@ -129,21 +142,54 @@ export default function App() {
     setProposals(list);
   }, []);
 
-  const flushPendingSave = useCallback(async () => {
-    if (saveTimerRef.current !== null) {
-      window.clearTimeout(saveTimerRef.current);
-      saveTimerRef.current = null;
+  // Tick countdown clock only while any ephemeral live_until timer is active
+  const hasAnyActiveEphemeral = useMemo(() => {
+    if (isEphemeralLive(activeNote, nowMs)) return true;
+    return notes.some((n) => isEphemeralLive(n, nowMs));
+  }, [activeNote, notes, nowMs]);
+
+  const prevActiveEphemeralRef = useRef(false);
+  useEffect(() => {
+    const activeNow = isEphemeralLive(activeNote, nowMs);
+    if (prevActiveEphemeralRef.current && !activeNow) {
+      void refreshNoteList(searchQueryRef.current, liveOnlyFilterRef.current);
     }
-    const pending = pendingBodyRef.current;
-    if (!pending) return;
-    pendingBodyRef.current = null;
-    setSaving(true);
-    try {
-      await api.updateNote(pending.id, { body: pending.body });
-    } finally {
-      setSaving(false);
+    prevActiveEphemeralRef.current = activeNow;
+  }, [activeNote, nowMs, refreshNoteList]);
+
+  useEffect(() => {
+    if (!hasAnyActiveEphemeral) return;
+    const handle = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(handle);
+  }, [hasAnyActiveEphemeral]);
+
+  // Strictly serialized save & safe-delete queue: eliminates concurrent out-of-order writes,
+  // in-flight flush races, and delete-while-saving NoteNotFound / zombie resurrection races.
+  const getSaveQueue = useCallback(() => {
+    if (!saveQueueRef.current) {
+      saveQueueRef.current = new NoteSaveQueue({
+        debounceMs: 360,
+        writeNote: (id, body) => api.updateNote(id, { body }),
+        onAfterWrite: async () => {
+          await refreshNoteList(searchQueryRef.current, liveOnlyFilterRef.current);
+        },
+        onSavingChange: setSaving,
+      });
     }
+    return saveQueueRef.current;
+  }, [refreshNoteList]);
+
+  useEffect(() => {
+    return () => {
+      saveQueueRef.current?.dispose();
+    };
   }, []);
+
+  const flushPendingSave = useCallback(async () => {
+    await getSaveQueue().flush();
+  }, [getSaveQueue]);
 
   const openNote = useCallback(
     async (id: string, bumpFocus = true) => {
@@ -165,7 +211,10 @@ export default function App() {
       const list = await refreshNoteList('', false);
       if (!mounted) return;
       if (list.length > 0) {
-        const targetId = initialState === 'local' ? (list.find((n) => !n.live)?.id ?? list[0].id) : list[0].id;
+        const targetId =
+          initialState === 'local'
+            ? (list.find((n) => !isEffectivelyLive(n))?.id ?? list[0].id)
+            : list[0].id;
         await openNote(targetId, !initialState);
       } else {
         const created = await api.createNote(null, true, '');
@@ -202,91 +251,109 @@ export default function App() {
     setSwitcherOpen(false);
     setAaOpen(false);
     setSearchQuery('');
-    await refreshNoteList('', liveOnlyFilter);
+    await refreshNoteList('', liveOnlyFilterRef.current);
     setFocusNonce((n) => n + 1);
-  }, [activeNote?.workspace, flushPendingSave, liveOnlyFilter, refreshNoteList]);
+  }, [activeNote?.workspace, flushPendingSave, refreshNoteList]);
 
-  // Subscribe to native Tauri events (live MCP proposals, external .md edits, tray/hotkey triggers)
+  const handleCreateNewRef = useRef(handleCreateNew);
+  handleCreateNewRef.current = handleCreateNew;
+
+  const refreshNoteListRef = useRef(refreshNoteList);
+  refreshNoteListRef.current = refreshNoteList;
+
+  const refreshProposalsRef = useRef(refreshProposals);
+  refreshProposalsRef.current = refreshProposals;
+
+  // Subscribe ONCE to native Tauri events with cancelled guard + ref-stabilized handlers
+  // so typing in Ctrl+K or StrictMode double-mounts never tear down or leak async listeners.
   useEffect(() => {
+    let cancelled = false;
     const cleanups: Array<() => void> = [];
 
-    void api
-      .listenEvent<void>('vault://proposals-changed', async () => {
-        const cur = activeNoteIdRef.current;
-        if (cur) {
-          await refreshProposals(cur);
+    const register = <T,>(eventName: string, handler: (payload: T) => void) => {
+      void api.listenEvent<T>(eventName, handler).then((unlisten) => {
+        if (cancelled) {
+          unlisten();
+        } else {
+          cleanups.push(unlisten);
         }
-        await refreshNoteList(searchQuery, liveOnlyFilter);
-      })
-      .then((fn) => cleanups.push(fn));
+      });
+    };
 
-    void api
-      .listenEvent<string[]>('vault://changed', async (changedIds) => {
-        await refreshNoteList(searchQuery, liveOnlyFilter);
-        const cur = activeNoteIdRef.current;
-        if (cur && changedIds.includes(cur) && !pendingBodyRef.current) {
-          const fresh = await api.getNote(cur);
+    register<void>('vault://proposals-changed', async () => {
+      const cur = activeNoteIdRef.current;
+      if (cur) {
+        await refreshProposalsRef.current(cur);
+      }
+      await refreshNoteListRef.current(searchQueryRef.current, liveOnlyFilterRef.current);
+    });
+
+    register<string[]>('vault://changed', async (changedIds) => {
+      await refreshNoteListRef.current(searchQueryRef.current, liveOnlyFilterRef.current);
+      const cur = activeNoteIdRef.current;
+      const queue = saveQueueRef.current;
+      if (cur && changedIds.includes(cur) && !queue?.isBusy()) {
+        const fresh = await api.getNote(cur);
+        if (activeNoteIdRef.current === cur && !queue?.isBusy()) {
           setActiveNote(fresh);
           setDisplayTitle(fresh.title);
           setEditorRevision((r) => r + 1);
         }
-      })
-      .then((fn) => cleanups.push(fn));
+      }
+    });
 
-    void api
-      .listenEvent<void>('app://new-note', () => {
-        void handleCreateNew();
-      })
-      .then((fn) => cleanups.push(fn));
+    register<void>('app://new-note', () => {
+      void handleCreateNewRef.current();
+    });
 
-    void api
-      .listenEvent<void>('app://focused', () => {
-        setFocusNonce((n) => n + 1);
-      })
-      .then((fn) => cleanups.push(fn));
+    register<void>('app://focused', () => {
+      setFocusNonce((n) => n + 1);
+    });
 
     return () => {
+      cancelled = true;
       cleanups.forEach((fn) => fn());
     };
-  }, [handleCreateNew, liveOnlyFilter, refreshNoteList, refreshProposals, searchQuery]);
+  }, []);
 
   const handleMarkdownChange = useCallback(
     (nextBody: string) => {
       const id = activeNoteIdRef.current;
-      if (!id) return;
+      const queue = getSaveQueue();
+      if (!id || queue.isDeleted(id)) return;
 
       const derived = deriveTitleFromMarkdown(nextBody);
       setDisplayTitle(derived);
-      setActiveNote((prev) => (prev && prev.id === id ? { ...prev, body: nextBody, title: derived } : prev));
-      pendingBodyRef.current = { id, body: nextBody };
-      setSaving(true);
-
-      if (saveTimerRef.current !== null) {
-        window.clearTimeout(saveTimerRef.current);
-      }
-      saveTimerRef.current = window.setTimeout(async () => {
-        saveTimerRef.current = null;
-        const payload = pendingBodyRef.current;
-        if (!payload) return;
-        pendingBodyRef.current = null;
-        try {
-          await api.updateNote(payload.id, { body: payload.body });
-          await refreshNoteList(searchQuery, liveOnlyFilter);
-        } finally {
-          setSaving(false);
-        }
-      }, 360);
+      setActiveNote((prev) =>
+        prev && prev.id === id ? { ...prev, body: nextBody, title: derived } : prev,
+      );
+      queue.schedule(id, nextBody);
     },
-    [liveOnlyFilter, refreshNoteList, searchQuery],
+    [getSaveQueue],
   );
 
-  const handleToggleLive = useCallback(async () => {
-    if (!activeNote) return;
-    await flushPendingSave();
-    const updated = await api.updateNote(activeNote.id, { live: !activeNote.live });
-    setActiveNote(updated);
-    await refreshNoteList(searchQuery, liveOnlyFilter);
-  }, [activeNote, flushPendingSave, liveOnlyFilter, refreshNoteList, searchQuery]);
+  const handleToggleLive = useCallback(
+    async (ephemeral = false) => {
+      if (!activeNote) return;
+      await flushPendingSave();
+      const now = Date.now();
+      let updated: Note;
+      if (ephemeral) {
+        updated = await api.setEphemeralLive(activeNote.id, EPHEMERAL_LIVE_MINUTES);
+      } else {
+        const currentlyLive =
+          activeNote.live || getLiveUntilRemainingMs(activeNote.liveUntil, now) > 0;
+        updated = await api.updateNote(activeNote.id, {
+          live: !currentlyLive,
+          liveUntil: null,
+        });
+      }
+      setNowMs(Date.now());
+      setActiveNote(updated);
+      await refreshNoteList(searchQueryRef.current, liveOnlyFilterRef.current);
+    },
+    [activeNote, flushPendingSave, refreshNoteList],
+  );
 
   const handleSaveWorkspace = useCallback(
     async (workspace: string | null) => {
@@ -294,9 +361,9 @@ export default function App() {
       await flushPendingSave();
       const updated = await api.updateNote(activeNote.id, { workspace });
       setActiveNote(updated);
-      await refreshNoteList(searchQuery, liveOnlyFilter);
+      await refreshNoteList(searchQueryRef.current, liveOnlyFilterRef.current);
     },
-    [activeNote, flushPendingSave, liveOnlyFilter, refreshNoteList, searchQuery],
+    [activeNote, flushPendingSave, refreshNoteList],
   );
 
   const handleTogglePin = useCallback(async () => {
@@ -307,9 +374,9 @@ export default function App() {
 
   const handleDeleteNote = useCallback(
     async (id: string) => {
-      await api.deleteNote(id);
-      const remaining = await refreshNoteList(searchQuery, liveOnlyFilter);
-      if (activeNote?.id === id) {
+      await getSaveQueue().deleteNote(id, (noteId) => api.deleteNote(noteId));
+      const remaining = await refreshNoteList(searchQueryRef.current, liveOnlyFilterRef.current);
+      if (activeNoteIdRef.current === id) {
         if (remaining.length > 0) {
           await openNote(remaining[0].id, true);
         } else {
@@ -317,7 +384,7 @@ export default function App() {
         }
       }
     },
-    [activeNote?.id, handleCreateNew, liveOnlyFilter, openNote, refreshNoteList, searchQuery],
+    [getSaveQueue, handleCreateNew, openNote, refreshNoteList],
   );
 
   const handleAcceptProposal = useCallback(
@@ -330,12 +397,12 @@ export default function App() {
         setDisplayTitle(updated.title);
         setEditorRevision((r) => r + 1);
         await refreshProposals(updated.id);
-        await refreshNoteList(searchQuery, liveOnlyFilter);
+        await refreshNoteList(searchQueryRef.current, liveOnlyFilterRef.current);
       } finally {
         setBusyProposalId(null);
       }
     },
-    [flushPendingSave, liveOnlyFilter, refreshNoteList, refreshProposals, searchQuery],
+    [flushPendingSave, refreshNoteList, refreshProposals],
   );
 
   const handleDismissProposal = useCallback(
@@ -346,12 +413,12 @@ export default function App() {
         if (activeNote) {
           await refreshProposals(activeNote.id);
         }
-        await refreshNoteList(searchQuery, liveOnlyFilter);
+        await refreshNoteList(searchQueryRef.current, liveOnlyFilterRef.current);
       } finally {
         setBusyProposalId(null);
       }
     },
-    [activeNote, liveOnlyFilter, refreshNoteList, refreshProposals, searchQuery],
+    [activeNote, refreshNoteList, refreshProposals],
   );
 
   // Global in-window keyboard shortcuts
@@ -371,7 +438,7 @@ export default function App() {
       }
       if (mod && e.shiftKey && e.key.toLowerCase() === 'l') {
         e.preventDefault();
-        void handleToggleLive();
+        void handleToggleLive(e.altKey);
         return;
       }
       if (mod && e.shiftKey && e.key.toLowerCase() === 'p') {
@@ -393,7 +460,7 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [handleCreateNew, handleToggleLive, handleTogglePin, switcherOpen]);
 
-  const isLive = activeNote?.live ?? false;
+  const isLive = isEffectivelyLive(activeNote, nowMs);
   const dimChrome = (zenMode || !windowFocused) && !switcherOpen && !aaOpen;
 
   return (
@@ -411,7 +478,9 @@ export default function App() {
 
       <WhisperHeader
         title={displayTitle}
-        live={isLive}
+        live={activeNote?.live ?? false}
+        liveUntil={activeNote?.liveUntil ?? null}
+        nowMs={nowMs}
         pinnedOnTop={pinnedOnTop}
         pendingProposals={proposals.length}
         switcherOpen={switcherOpen}
@@ -419,7 +488,7 @@ export default function App() {
           setAaOpen(false);
           setSwitcherOpen((o) => !o);
         }}
-        onToggleLive={() => void handleToggleLive()}
+        onToggleLive={(ephemeral) => void handleToggleLive(ephemeral)}
         onTogglePin={() => void handleTogglePin()}
         onNewNote={() => void handleCreateNew()}
         onHide={() => void api.hideToTray()}
@@ -467,6 +536,7 @@ export default function App() {
         activeId={activeNote?.id ?? null}
         activeWorkspace={activeNote?.workspace ?? null}
         notes={notes}
+        nowMs={nowMs}
         query={searchQuery}
         liveOnly={liveOnlyFilter}
         onQueryChange={setSearchQuery}

@@ -1,33 +1,67 @@
 #Requires -Version 7.0
+param(
+  [switch]$SkipBuild
+)
+
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $PluginSrc = Join-Path $RepoRoot 'plugin'
 $PluginDest = Join-Path $env:USERPROFILE '.gemini\config\plugins\engram'
+$BinDir = Join-Path $PluginDest 'bin'
 $McpBinarySrc = Join-Path $RepoRoot 'target\release\engram-mcp.exe'
-$McpBinaryDest = Join-Path $PluginDest 'bin\engram-mcp.exe'
+$McpBinaryDest = Join-Path $BinDir 'engram-mcp.exe'
+$McpBinaryNew = Join-Path $BinDir 'engram-mcp.new.exe'
 
-if (-not (Test-Path $McpBinarySrc)) {
+if (-not $SkipBuild -or -not (Test-Path $McpBinarySrc)) {
   Write-Host 'Building release Engram MCP server binary...'
   Push-Location $RepoRoot
   try {
-    cargo build --release --offline -p engram-mcp
+    cargo build --release --bin engram-mcp
   } finally {
     Pop-Location
   }
 }
 
 New-Item -ItemType Directory -Force -Path $PluginDest | Out-Null
-New-Item -ItemType Directory -Force -Path (Join-Path $PluginDest 'bin') | Out-Null
+New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $PluginDest 'assets') | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $PluginDest 'skills\engram') | Out-Null
+
+# Clean up any previously parked/unheld binaries before staging
+foreach ($pattern in @('engram-mcp.prev-*.exe', 'engram-mcp.old.*.exe', 'engram-mcp.new.exe')) {
+  Get-ChildItem -Path $BinDir -Filter $pattern -ErrorAction SilentlyContinue | ForEach-Object {
+    try {
+      Remove-Item -Force -Path $_.FullName -ErrorAction Stop
+    } catch {
+      # Still held open by a live MCP host process; will be cleaned on a subsequent install
+    }
+  }
+}
 
 Copy-Item -Force (Join-Path $PluginSrc 'plugin.json') (Join-Path $PluginDest 'plugin.json')
 Copy-Item -Force (Join-Path $PluginSrc 'README.md') (Join-Path $PluginDest 'README.md')
 Copy-Item -Force (Join-Path $PluginSrc 'assets\logo.svg') (Join-Path $PluginDest 'assets\logo.svg')
 Copy-Item -Force (Join-Path $PluginSrc 'skills\engram\SKILL.md') (Join-Path $PluginDest 'skills\engram\SKILL.md')
-Copy-Item -Force $McpBinarySrc $McpBinaryDest
+
+# Lock-safe atomic binary swap: stage .new.exe -> park locked target as .old.<epoch>.exe -> swap .new.exe in
+Copy-Item -Force $McpBinarySrc $McpBinaryNew
+$parkedOld = $null
+if (Test-Path $McpBinaryDest) {
+  $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+  $parkedOld = Join-Path $BinDir "engram-mcp.old.$epoch.exe"
+  Move-Item -Force $McpBinaryDest $parkedOld
+}
+Move-Item -Force $McpBinaryNew $McpBinaryDest
+
+if ($parkedOld -and (Test-Path $parkedOld)) {
+  try {
+    Remove-Item -Force -Path $parkedOld -ErrorAction Stop
+  } catch {
+    Write-Host "Parked running binary at $parkedOld (will be cleaned on next install)."
+  }
+}
 
 # Write mcp_config.json with resolved executable path (${PLUGIN_ROOT} is not expanded in "command")
 $mcpConfig = @{

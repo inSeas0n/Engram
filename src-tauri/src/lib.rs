@@ -1,20 +1,84 @@
 use engram_core::{
-    Note, NoteSummary, Proposal, ProposalKind, ProposalStatus, UpdateNotePatch, VaultStore,
-    STAMP_FILE_NAME,
+    compute_live_until_rfc3339, sha256_hex, Note, NoteSummary, Proposal, ProposalKind,
+    ProposalStatus, UpdateNotePatch, VaultStore, STAMP_FILE_NAME,
 };
 use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::Serialize;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs;
+use std::io::ErrorKind;
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
+const MAX_HASHES_PER_NOTE: usize = 8;
+const SELF_WRITE_TTL: Duration = Duration::from_secs(60);
+const PROPOSALS_DEBOUNCE: Duration = Duration::from_millis(150);
+
+#[derive(Default)]
+struct SelfWriteTracker {
+    hashes: HashMap<String, VecDeque<(String, Instant)>>,
+    deletes: HashMap<String, Instant>,
+}
+
+impl SelfWriteTracker {
+    fn record_hash(&mut self, id: &str, sha256: &str) {
+        let now = Instant::now();
+        self.prune(now);
+        let queue = self.hashes.entry(id.to_string()).or_default();
+        if let Some(pos) = queue.iter().position(|(h, _)| h == sha256) {
+            queue.remove(pos);
+        }
+        queue.push_back((sha256.to_string(), now));
+        while queue.len() > MAX_HASHES_PER_NOTE {
+            queue.pop_front();
+        }
+        self.deletes.remove(id);
+    }
+
+    fn record_delete(&mut self, id: &str) {
+        let now = Instant::now();
+        self.prune(now);
+        self.deletes.insert(id.to_string(), now);
+    }
+
+    fn matches_hash(&mut self, id: &str, disk_sha256: &str) -> bool {
+        let now = Instant::now();
+        self.prune(now);
+        self.hashes
+            .get(id)
+            .map(|queue| queue.iter().any(|(h, _)| h == disk_sha256))
+            .unwrap_or(false)
+    }
+
+    fn matches_delete(&mut self, id: &str) -> bool {
+        let now = Instant::now();
+        self.prune(now);
+        self.deletes.contains_key(id)
+    }
+
+    fn prune(&mut self, now: Instant) {
+        self.hashes.retain(|_, queue| {
+            while let Some((_, ts)) = queue.front() {
+                if now.duration_since(*ts) > SELF_WRITE_TTL {
+                    queue.pop_front();
+                } else {
+                    break;
+                }
+            }
+            !queue.is_empty()
+        });
+        self.deletes
+            .retain(|_, ts| now.duration_since(*ts) <= SELF_WRITE_TTL);
+    }
+}
+
 struct AppState {
     store: VaultStore,
-    self_writes: Arc<Mutex<HashMap<String, Instant>>>,
+    self_writes: Arc<Mutex<SelfWriteTracker>>,
     _watcher: Mutex<Option<RecommendedWatcher>>,
 }
 
@@ -33,7 +97,7 @@ fn get_vault_info(state: State<'_, AppState>) -> Result<VaultInfo, String> {
         .store
         .list_notes(None, false)
         .map_err(|e| e.to_string())?;
-    let live_count = all.iter().filter(|n| n.live).count();
+    let live_count = all.iter().filter(|n| n.is_live_now()).count();
     Ok(VaultInfo {
         vault_dir: state.store.root().to_string_lossy().to_string(),
         total_count: all.len(),
@@ -79,12 +143,13 @@ fn create_note(
     workspace: Option<String>,
     live: Option<bool>,
 ) -> Result<Note, String> {
-    let note = state
+    let tracker = Arc::clone(&state.self_writes);
+    state
         .store
-        .create_note(body, workspace, live.unwrap_or(true))
-        .map_err(|e| e.to_string())?;
-    record_self_write(&state.self_writes, &note.id);
-    Ok(note)
+        .create_note_with_hook(body, workspace, live.unwrap_or(true), |id, sha| {
+            record_self_write_hash(&tracker, id, sha);
+        })
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -93,18 +158,43 @@ fn update_note(
     id: String,
     patch: UpdateNotePatch,
 ) -> Result<Note, String> {
-    record_self_write(&state.self_writes, &id);
-    let note = state
+    let tracker = Arc::clone(&state.self_writes);
+    state
         .store
-        .update_note(&id, patch)
-        .map_err(|e| e.to_string())?;
-    record_self_write(&state.self_writes, &id);
-    Ok(note)
+        .update_note_with_hook(&id, patch, |note_id, sha| {
+            record_self_write_hash(&tracker, note_id, sha);
+        })
+        .map_err(|e| e.to_string())
+}
+
+/// UI-only ephemeral Live toggle: sets `live = false` and `live_until = now + minutes` (default 15m).
+#[tauri::command]
+fn set_ephemeral_live(
+    state: State<'_, AppState>,
+    id: String,
+    minutes: Option<i64>,
+) -> Result<Note, String> {
+    let until = compute_live_until_rfc3339(minutes.unwrap_or(15));
+    let tracker = Arc::clone(&state.self_writes);
+    state
+        .store
+        .update_note_with_hook(
+            &id,
+            UpdateNotePatch {
+                live: Some(false),
+                live_until: Some(Some(until)),
+                ..Default::default()
+            },
+            |note_id, sha| {
+                record_self_write_hash(&tracker, note_id, sha);
+            },
+        )
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 fn delete_note(state: State<'_, AppState>, id: String) -> Result<(), String> {
-    record_self_write(&state.self_writes, &id);
+    record_self_delete(&state.self_writes, &id);
     state.store.delete_note(&id).map_err(|e| e.to_string())
 }
 
@@ -118,12 +208,13 @@ fn list_proposals(state: State<'_, AppState>, note_id: String) -> Result<Vec<Pro
 
 #[tauri::command]
 fn accept_proposal(state: State<'_, AppState>, proposal_id: String) -> Result<Note, String> {
-    let note = state
+    let tracker = Arc::clone(&state.self_writes);
+    state
         .store
-        .accept_proposal(&proposal_id)
-        .map_err(|e| e.to_string())?;
-    record_self_write(&state.self_writes, &note.id);
-    Ok(note)
+        .accept_proposal_with_hook(&proposal_id, |note_id, sha| {
+            record_self_write_hash(&tracker, note_id, sha);
+        })
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -181,21 +272,83 @@ fn quit_app(app: AppHandle) {
     app.exit(0);
 }
 
-fn record_self_write(map: &Arc<Mutex<HashMap<String, Instant>>>, id: &str) {
-    if let Ok(mut guard) = map.lock() {
-        guard.insert(id.to_string(), Instant::now());
+fn record_self_write_hash(tracker: &Arc<Mutex<SelfWriteTracker>>, id: &str, sha256: &str) {
+    if let Ok(mut guard) = tracker.lock() {
+        guard.record_hash(id, sha256);
     }
 }
 
-fn is_recent_self_write(map: &Arc<Mutex<HashMap<String, Instant>>>, id: &str) -> bool {
-    if let Ok(mut guard) = map.lock() {
-        let now = Instant::now();
-        guard.retain(|_, ts| now.duration_since(*ts) < Duration::from_millis(1200));
-        if let Some(ts) = guard.get(id) {
-            return now.duration_since(*ts) < Duration::from_millis(950);
-        }
+fn record_self_delete(tracker: &Arc<Mutex<SelfWriteTracker>>, id: &str) {
+    if let Ok(mut guard) = tracker.lock() {
+        guard.record_delete(id);
     }
-    false
+}
+
+fn is_self_write_echo(
+    tracker: &Arc<Mutex<SelfWriteTracker>>,
+    stem: &str,
+    path: &std::path::Path,
+) -> Option<bool> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            let disk_sha = sha256_hex(&bytes);
+            if let Ok(mut guard) = tracker.lock() {
+                return Some(guard.matches_hash(stem, &disk_sha));
+            }
+            Some(false)
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if let Ok(mut guard) = tracker.lock() {
+                return Some(guard.matches_delete(stem));
+            }
+            Some(false)
+        }
+        Err(_) => None,
+    }
+}
+
+fn spawn_proposals_debouncer(app: AppHandle) -> Arc<(Mutex<Option<Instant>>, Condvar)> {
+    let signal = Arc::new((Mutex::new(None::<Instant>), Condvar::new()));
+    let worker_signal = Arc::clone(&signal);
+    std::thread::spawn(move || {
+        let (lock, cvar) = &*worker_signal;
+        loop {
+            let mut guard = match lock.lock() {
+                Ok(g) => g,
+                Err(_) => return,
+            };
+            while guard.is_none() {
+                guard = match cvar.wait(guard) {
+                    Ok(g) => g,
+                    Err(_) => return,
+                };
+            }
+            while let Some(deadline) = *guard {
+                let now = Instant::now();
+                if now >= deadline {
+                    *guard = None;
+                    drop(guard);
+                    let _ = app.emit("vault://proposals-changed", ());
+                    break;
+                }
+                let remaining = deadline.saturating_duration_since(now);
+                let (next_guard, _) = match cvar.wait_timeout(guard, remaining) {
+                    Ok(pair) => pair,
+                    Err(_) => return,
+                };
+                guard = next_guard;
+            }
+        }
+    });
+    signal
+}
+
+fn trigger_proposals_debounce(signal: &Arc<(Mutex<Option<Instant>>, Condvar)>) {
+    let (lock, cvar) = &**signal;
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some(Instant::now() + PROPOSALS_DEBOUNCE);
+        cvar.notify_one();
+    }
 }
 
 fn toggle_main_window(app: &AppHandle) {
@@ -225,12 +378,15 @@ fn show_main_window(app: &AppHandle) {
 fn start_vault_watcher(
     app: AppHandle,
     store: VaultStore,
-    self_writes: Arc<Mutex<HashMap<String, Instant>>>,
+    self_writes: Arc<Mutex<SelfWriteTracker>>,
 ) -> Option<RecommendedWatcher> {
     let watch_root = store.root().to_path_buf();
+    let proposals_signal = spawn_proposals_debouncer(app.clone());
+
     let watcher_result = notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(event) = res else { return };
         let mut proposals_dirty = false;
+        let mut seen_ids: HashSet<String> = HashSet::new();
         let mut external_note_ids: Vec<String> = Vec::new();
 
         for path in &event.paths {
@@ -251,14 +407,16 @@ fn start_vault_watcher(
                 .and_then(|_| path.file_stem())
                 .and_then(|s| s.to_str())
             {
-                if !is_recent_self_write(&self_writes, stem) {
+                if matches!(is_self_write_echo(&self_writes, stem, path), Some(false))
+                    && seen_ids.insert(stem.to_string())
+                {
                     external_note_ids.push(stem.to_string());
                 }
             }
         }
 
         if proposals_dirty {
-            let _ = app.emit("vault://proposals-changed", ());
+            trigger_proposals_debounce(&proposals_signal);
         }
         if !external_note_ids.is_empty() {
             let _ = store.sync_from_disk();
@@ -286,7 +444,7 @@ fn start_vault_watcher(
 pub fn run() {
     let store = VaultStore::open_default().expect("failed to initialize Engram vault");
     let _ = store.ensure_welcome_seed();
-    let self_writes = Arc::new(Mutex::new(HashMap::new()));
+    let self_writes = Arc::new(Mutex::new(SelfWriteTracker::default()));
 
     tauri::Builder::default()
         .plugin(
@@ -353,7 +511,8 @@ pub fn run() {
             }
             let _tray = tray_builder.build(app)?;
 
-            let watcher = start_vault_watcher(app.handle().clone(), store.clone(), self_writes.clone());
+            let watcher =
+                start_vault_watcher(app.handle().clone(), store.clone(), self_writes.clone());
             if let Some(state) = app.try_state::<AppState>() {
                 if let Ok(mut guard) = state._watcher.lock() {
                     *guard = watcher;
@@ -375,6 +534,7 @@ pub fn run() {
             get_note,
             create_note,
             update_note,
+            set_ephemeral_live,
             delete_note,
             list_proposals,
             accept_proposal,
@@ -387,4 +547,41 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running Engram");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn self_write_hash_suppresses_echo_but_not_external_edits() {
+        let tracker = Arc::new(Mutex::new(SelfWriteTracker::default()));
+        let dir = std::env::temp_dir().join(format!("engram_tauri_test_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let note_path = dir.join("note1.md");
+
+        let our_bytes = b"---\nid: note1\nlive: true\n---\n\n# Our Write\n";
+        let our_sha = sha256_hex(our_bytes);
+        record_self_write_hash(&tracker, "note1", &our_sha);
+        fs::write(&note_path, our_bytes).unwrap();
+
+        // Repeated watcher notifications for our exact content are suppressed
+        assert_eq!(is_self_write_echo(&tracker, "note1", &note_path), Some(true));
+        assert_eq!(is_self_write_echo(&tracker, "note1", &note_path), Some(true));
+
+        // Immediate external edit with different content is NOT suppressed!
+        let ext_bytes = b"---\nid: note1\nlive: true\n---\n\n# External Edit\n";
+        fs::write(&note_path, ext_bytes).unwrap();
+        assert_eq!(
+            is_self_write_echo(&tracker, "note1", &note_path),
+            Some(false)
+        );
+
+        // Self-delete suppression
+        record_self_delete(&tracker, "note1");
+        fs::remove_file(&note_path).unwrap();
+        assert_eq!(is_self_write_echo(&tracker, "note1", &note_path), Some(true));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

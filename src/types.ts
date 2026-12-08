@@ -3,6 +3,7 @@ export interface Note {
   title: string;
   body: string;
   live: boolean;
+  liveUntil: string | null;
   workspace: string | null;
   pinned: boolean;
   created: string;
@@ -16,6 +17,7 @@ export interface NoteSummary {
   title: string;
   preview: string;
   live: boolean;
+  liveUntil: string | null;
   workspace: string | null;
   pinned: boolean;
   created: string;
@@ -39,6 +41,7 @@ export interface Proposal {
 export interface UpdateNotePatch {
   body?: string;
   live?: boolean;
+  liveUntil?: string | null;
   workspace?: string | null;
   pinned?: boolean;
 }
