@@ -7,7 +7,7 @@ interface IconProps {
 }
 
 /**
- * Canonical Engram Google AI-Era 2026 borderless emblem (Calligraphic Quill & Offset Ink Sweep).
+ * Canonical Engram Google AI-Era 2026 borderless emblem (Calligraphic Quill & Engram Wave).
  * Uses unique `engram-ui-*` gradient IDs to stay collision-free inside the app DOM.
  */
 export const EngramMark: React.FC<{ size?: number; className?: string }> = ({
@@ -24,42 +24,42 @@ export const EngramMark: React.FC<{ size?: number; className?: string }> = ({
   >
     <defs>
         <clipPath id="engram-ui-clip">
-          <path d="M 146.0 25.0 C 156.5 30.0 150.5 54.0 129.0 78.5 C 108.5 102.0 78.0 113.5 50.0 113.5 C 42.5 113.5 39.5 109.0 44.0 102.0 C 55.0 84.5 74.0 65.5 98.0 44.5 C 116.5 28.0 136.0 20.0 146.0 25.0 Z"/>
-          <path d="M 46.0 148.5 C 43.0 142.0 52.0 135.5 67.0 135.0 C 96.0 134.0 124.0 139.5 151.0 132.5 C 162.5 129.5 170.0 135.5 165.5 144.5 C 158.0 159.0 130.0 163.5 98.0 160.5 C 72.0 158.0 49.0 155.5 46.0 148.5 Z"/>
+          <path d="M 156.0 24.0 C 164.0 30.0 154.0 52.0 128.0 76.0 C 102.0 100.0 68.0 112.0 46.0 114.0 C 42.0 114.5 41.5 110.0 45.0 104.5 C 58.0 84.0 82.0 62.0 110.0 40.0 C 128.0 25.5 147.0 18.0 156.0 24.0 Z"/>
+          <path d="M 27.0 151.0 C 23.0 138.0 40.0 123.5 67.0 125.5 C 89.5 127.5 103.5 141.5 125.0 137.5 C 141.0 134.5 152.5 123.5 162.5 128.0 C 170.5 131.5 170.0 148.5 156.5 159.5 C 138.0 173.5 109.5 172.0 85.5 160.5 C 65.5 151.0 50.0 153.5 37.5 160.5 C 31.5 163.5 29.0 157.5 27.0 151.0 Z"/>
         </clipPath>
-        <linearGradient id="engram-ui-blue" x1="96" y1="112" x2="162" y2="152" gradientUnits="userSpaceOnUse">
+        <linearGradient id="engram-ui-blue" x1="96" y1="104" x2="164" y2="152" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#297CFF"/>
           <stop offset="55%" stopColor="#3187FC"/>
           <stop offset="100%" stopColor="#3E92FF"/>
         </linearGradient>
-        <radialGradient id="engram-ui-green" cx="60" cy="88" r="56" gradientUnits="userSpaceOnUse">
+        <radialGradient id="engram-ui-green" cx="58.0" cy="96.0" r="52.0" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#14B86B" stopOpacity="1"/>
           <stop offset="44%" stopColor="#18B678" stopOpacity="0.96"/>
           <stop offset="72%" stopColor="#1BAEA8" stopOpacity="0.64"/>
           <stop offset="88%" stopColor="#1E9CEB" stopOpacity="0.24"/>
           <stop offset="100%" stopColor="#297CFF" stopOpacity="0"/>
         </radialGradient>
-        <radialGradient id="engram-ui-red" cx="140" cy="28" r="62" gradientUnits="userSpaceOnUse">
+        <radialGradient id="engram-ui-red" cx="144.0" cy="28.0" r="56.0" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#F33E3F" stopOpacity="1"/>
           <stop offset="40%" stopColor="#F24344" stopOpacity="0.98"/>
           <stop offset="66%" stopColor="#EB4A5C" stopOpacity="0.72"/>
           <stop offset="85%" stopColor="#7676F6" stopOpacity="0.30"/>
           <stop offset="100%" stopColor="#3187FC" stopOpacity="0"/>
         </radialGradient>
-        <radialGradient id="engram-ui-gold" cx="100" cy="40" r="34" gradientUnits="userSpaceOnUse">
-          <stop offset="0%" stopColor="#F4A406" stopOpacity="1"/>
-          <stop offset="42%" stopColor="#F8920C" stopOpacity="0.94"/>
+        <radialGradient id="engram-ui-gold" cx="104.0" cy="40.0" r="30.0" gradientUnits="userSpaceOnUse">
+          <stop offset="0%" stopColor="#E88A04" stopOpacity="1"/>
+          <stop offset="42%" stopColor="#EB7410" stopOpacity="0.94"/>
           <stop offset="70%" stopColor="#F77A16" stopOpacity="0.50"/>
           <stop offset="88%" stopColor="#F47420" stopOpacity="0.12"/>
           <stop offset="100%" stopColor="#F47420" stopOpacity="0"/>
         </radialGradient>
-        <radialGradient id="engram-ui-lime" cx="78" cy="64" r="34" gradientUnits="userSpaceOnUse">
+        <radialGradient id="engram-ui-lime" cx="76.0" cy="68.0" r="30.0" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#68CE2A" stopOpacity="0.94"/>
           <stop offset="50%" stopColor="#3AC04E" stopOpacity="0.60"/>
           <stop offset="82%" stopColor="#1CB872" stopOpacity="0.14"/>
           <stop offset="100%" stopColor="#1CB872" stopOpacity="0"/>
         </radialGradient>
-        <radialGradient id="engram-ui-boost" cx="126" cy="152" r="92" gradientUnits="userSpaceOnUse">
+        <radialGradient id="engram-ui-boost" cx="124.0" cy="146.0" r="98.0" gradientUnits="userSpaceOnUse">
           <stop offset="0%" stopColor="#297CFF" stopOpacity="0.96"/>
           <stop offset="56%" stopColor="#3187FC" stopOpacity="0.48"/>
           <stop offset="100%" stopColor="#3187FC" stopOpacity="0"/>
