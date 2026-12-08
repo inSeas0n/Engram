@@ -440,8 +440,22 @@ fn start_vault_watcher(
     }
 }
 
+fn should_start_hidden<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    args.into_iter().any(|arg| {
+        let a = arg.as_ref();
+        a.eq_ignore_ascii_case("--hidden")
+            || a.eq_ignore_ascii_case("--minimized")
+            || a.eq_ignore_ascii_case("--start-hidden")
+    })
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let start_hidden = should_start_hidden(std::env::args().skip(1));
     let store = VaultStore::open_default().expect("failed to initialize Engram vault");
     let _ = store.ensure_welcome_seed();
     let self_writes = Arc::new(Mutex::new(SelfWriteTracker::default()));
@@ -519,6 +533,10 @@ pub fn run() {
                 }
             }
 
+            if !start_hidden {
+                show_main_window(app.handle());
+            }
+
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -583,5 +601,15 @@ mod tests {
         assert_eq!(is_self_write_echo(&tracker, "note1", &note_path), Some(true));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_hidden_parses_supported_startup_flags() {
+        assert!(!should_start_hidden::<[&str; 0], _>([]));
+        assert!(!should_start_hidden(["--other", "hidden"]));
+        assert!(should_start_hidden(["--hidden"]));
+        assert!(should_start_hidden(["--minimized"]));
+        assert!(should_start_hidden(["--start-hidden"]));
+        assert!(should_start_hidden(["--foo", "--HIDDEN", "--bar"]));
     }
 }

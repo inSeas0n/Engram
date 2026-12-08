@@ -22,8 +22,8 @@
         "decorations": false,
         "shadow": true,
         "transparent": false,
-        "visible": true,
-        "focus": true
+        "visible": false,
+        "focus": false
       }
     ],
     "security": {

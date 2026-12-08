@@ -30,12 +30,13 @@ A minimalist, local-first working-memory scratchpad & quiet margin whispers comp
 ## Running & Development
 
 ```powershell
-# Run standalone release desktop window directly
+# Run standalone release desktop window directly (pass --hidden to start silently in system tray)
 .\target\release\engram.exe
+.\target\release\engram.exe --hidden
 
-# Rebuild standalone release desktop exe (with embedded dist/ assets)
-npm run build
-cargo build --release -p engram-app --features custom-protocol
+# Rebuild, install standalone desktop app (%LOCALAPPDATA%\Programs\Engram),
+# register Start Menu + App Paths (Win+R -> engram), and configure Windows startup (--hidden)
+pwsh -NoLogo -NoProfile -NonInteractive -File .\scripts\install-app.ps1
 
 # Rebuild MCP server and install plugin (~/.gemini/config/plugins/engram)
 cargo build --release -p engram-mcp

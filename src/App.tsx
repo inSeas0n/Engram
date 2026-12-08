@@ -255,6 +255,9 @@ export default function App() {
     setFocusNonce((n) => n + 1);
   }, [activeNote?.workspace, flushPendingSave, refreshNoteList]);
 
+  const openNoteRef = useRef(openNote);
+  openNoteRef.current = openNote;
+
   const handleCreateNewRef = useRef(handleCreateNew);
   handleCreateNewRef.current = handleCreateNew;
 
@@ -263,6 +266,8 @@ export default function App() {
 
   const refreshProposalsRef = useRef(refreshProposals);
   refreshProposalsRef.current = refreshProposals;
+
+  const proposalBusyRef = useRef(false);
 
   // Subscribe ONCE to native Tauri events with cancelled guard + ref-stabilized handlers
   // so typing in Ctrl+K or StrictMode double-mounts never tear down or leak async listeners.
@@ -289,15 +294,41 @@ export default function App() {
     });
 
     register<string[]>('vault://changed', async (changedIds) => {
-      await refreshNoteListRef.current(searchQueryRef.current, liveOnlyFilterRef.current);
+      const remaining = await refreshNoteListRef.current(
+        searchQueryRef.current,
+        liveOnlyFilterRef.current,
+      );
       const cur = activeNoteIdRef.current;
       const queue = saveQueueRef.current;
       if (cur && changedIds.includes(cur) && !queue?.isBusy()) {
-        const fresh = await api.getNote(cur);
-        if (activeNoteIdRef.current === cur && !queue?.isBusy()) {
-          setActiveNote(fresh);
-          setDisplayTitle(fresh.title);
-          setEditorRevision((r) => r + 1);
+        try {
+          const fresh = await api.getNote(cur);
+          if (activeNoteIdRef.current === cur && !queue?.isBusy()) {
+            setActiveNote(fresh);
+            setDisplayTitle(fresh.title);
+            setEditorRevision((r) => r + 1);
+          }
+        } catch {
+          // External deletion or invalidation: fall back cleanly to next available note or empty state.
+          if (activeNoteIdRef.current !== cur || queue?.isBusy()) return;
+          try {
+            const candidates = remaining.some((n) => n.id !== cur)
+              ? remaining
+              : await api.listNotes(null, false);
+            const next = candidates.find((n) => n.id !== cur);
+            if (next) {
+              await openNoteRef.current(next.id, false);
+              return;
+            }
+          } catch {
+            // Fall through to clean empty state if fallback load also fails.
+          }
+          if (activeNoteIdRef.current === cur) {
+            setActiveNote(null);
+            setDisplayTitle('Untitled');
+            setProposals([]);
+            setEditorRevision((r) => r + 1);
+          }
         }
       }
     });
@@ -389,16 +420,21 @@ export default function App() {
 
   const handleAcceptProposal = useCallback(
     async (proposalId: string) => {
+      if (proposalBusyRef.current) return;
+      proposalBusyRef.current = true;
       setBusyProposalId(proposalId);
       try {
         await flushPendingSave();
         const updated = await api.acceptProposal(proposalId);
-        setActiveNote(updated);
-        setDisplayTitle(updated.title);
-        setEditorRevision((r) => r + 1);
-        await refreshProposals(updated.id);
+        if (activeNoteIdRef.current === updated.id) {
+          setActiveNote(updated);
+          setDisplayTitle(updated.title);
+          setEditorRevision((r) => r + 1);
+          await refreshProposals(updated.id);
+        }
         await refreshNoteList(searchQueryRef.current, liveOnlyFilterRef.current);
       } finally {
+        proposalBusyRef.current = false;
         setBusyProposalId(null);
       }
     },
@@ -407,18 +443,22 @@ export default function App() {
 
   const handleDismissProposal = useCallback(
     async (proposalId: string) => {
+      if (proposalBusyRef.current) return;
+      proposalBusyRef.current = true;
       setBusyProposalId(proposalId);
       try {
         await api.dismissProposal(proposalId);
-        if (activeNote) {
-          await refreshProposals(activeNote.id);
+        const cur = activeNoteIdRef.current;
+        if (cur) {
+          await refreshProposals(cur);
         }
         await refreshNoteList(searchQueryRef.current, liveOnlyFilterRef.current);
       } finally {
+        proposalBusyRef.current = false;
         setBusyProposalId(null);
       }
     },
-    [activeNote, refreshNoteList, refreshProposals],
+    [refreshNoteList, refreshProposals],
   );
 
   // Global in-window keyboard shortcuts

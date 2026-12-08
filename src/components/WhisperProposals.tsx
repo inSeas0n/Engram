@@ -101,7 +101,8 @@ export const WhisperProposals: React.FC<WhisperProposalsProps> = ({
       </div>
 
       {proposals.map((prop) => {
-        const disabled = busyId === prop.id;
+        const isCurrentBusy = busyId === prop.id;
+        const disabled = busyId !== null;
         const theme = KIND_THEMES[prop.kind] ?? KIND_THEMES.insight;
         const Icon = theme.icon;
 
@@ -114,7 +115,7 @@ export const WhisperProposals: React.FC<WhisperProposalsProps> = ({
             style={{
               background: theme.bg,
               border: theme.isAi ? '1px solid transparent' : `1px solid ${theme.outline}`,
-              opacity: disabled ? 0.58 : 1,
+              opacity: isCurrentBusy ? 0.58 : disabled ? 0.8 : 1,
             }}
           >
             <div className="flex items-center justify-between gap-2 text-[11.5px]">

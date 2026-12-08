@@ -143,9 +143,14 @@ function serializeBlock(node: JSONContent, indent: number): string | null {
         .join('\n');
     }
     case 'codeBlock': {
-      const lang = typeof node.attrs?.language === 'string' ? node.attrs.language : '';
+      const lang =
+        typeof node.attrs?.language === 'string'
+          ? node.attrs.language.replace(/`+/g, '').trim()
+          : '';
       const code = (node.content ?? []).map((c) => c.text ?? '').join('');
-      return `\`\`\`${lang}\n${code}\n\`\`\``;
+      const fenceLen = Math.max(3, maxConsecutiveBackticks(code) + 1);
+      const fence = '`'.repeat(fenceLen);
+      return `${fence}${lang}\n${code}\n${fence}`;
     }
     case 'horizontalRule': {
       return '---';
@@ -201,7 +206,7 @@ function serializeInline(nodes?: JSONContent[]): string {
       for (const mark of marks) {
         switch (mark.type) {
           case 'code':
-            text = `\`${text}\``;
+            text = serializeInlineCode(text);
             break;
           case 'bold':
             text = `**${text}**`;
@@ -226,6 +231,32 @@ function serializeInline(nodes?: JSONContent[]): string {
     .join('');
 }
 
+function maxConsecutiveBackticks(input: string): number {
+  let maxRun = 0;
+  let run = 0;
+  for (let i = 0; i < input.length; i++) {
+    if (input.charCodeAt(i) === 96 /* '`' */) {
+      run += 1;
+      if (run > maxRun) maxRun = run;
+    } else {
+      run = 0;
+    }
+  }
+  return maxRun;
+}
+
+function serializeInlineCode(text: string): string {
+  const delimLen = maxConsecutiveBackticks(text) + 1;
+  const delim = '`'.repeat(delimLen);
+  const startsOrEndsWithBacktick = text.startsWith('`') || text.endsWith('`');
+  const startsAndEndsWithSpace =
+    text.length > 0 && text.startsWith(' ') && text.endsWith(' ') && !/^ +$/.test(text);
+  if (startsOrEndsWithBacktick || startsAndEndsWithSpace) {
+    return `${delim} ${text} ${delim}`;
+  }
+  return `${delim}${text}${delim}`;
+}
+
 const MAX_TITLE_CHARS = 36;
 const MIN_CLAUSE_BREAK_CHARS = 10;
 const MIN_WORD_BOUNDARY_CHARS = 14;
@@ -234,7 +265,7 @@ const TRAILING_STOPWORDS = new Set([
 ]);
 
 function trimTrailingTitlePunct(s: string): string {
-  return s.replace(/[\s,;:\-—–/|(\[]+$/g, '');
+  return s.replace(/[\s,;:\-—–/|([]+$/g, '');
 }
 
 /**

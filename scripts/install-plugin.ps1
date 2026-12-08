@@ -46,14 +46,21 @@ Copy-Item -Force (Join-Path $PluginSrc 'assets\logo.svg') (Join-Path $PluginDest
 Copy-Item -Force (Join-Path $PluginSrc 'skills\engram\SKILL.md') (Join-Path $PluginDest 'skills\engram\SKILL.md')
 
 # Lock-safe atomic binary swap: stage .new.exe -> park locked target as .old.<epoch>.exe -> swap .new.exe in
-Copy-Item -Force $McpBinarySrc $McpBinaryNew
+Copy-Item -Force -LiteralPath $McpBinarySrc -Destination $McpBinaryNew
 $parkedOld = $null
-if (Test-Path $McpBinaryDest) {
+if (Test-Path -LiteralPath $McpBinaryDest) {
   $epoch = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
   $parkedOld = Join-Path $BinDir "engram-mcp.old.$epoch.exe"
-  Move-Item -Force $McpBinaryDest $parkedOld
+  Move-Item -Force -LiteralPath $McpBinaryDest -Destination $parkedOld
 }
-Move-Item -Force $McpBinaryNew $McpBinaryDest
+try {
+  Move-Item -Force -LiteralPath $McpBinaryNew -Destination $McpBinaryDest
+} catch {
+  if ($parkedOld -and (Test-Path -LiteralPath $parkedOld)) {
+    Move-Item -Force -LiteralPath $parkedOld -Destination $McpBinaryDest -ErrorAction SilentlyContinue
+  }
+  throw
+}
 
 if ($parkedOld -and (Test-Path $parkedOld)) {
   try {

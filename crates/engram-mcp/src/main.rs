@@ -12,8 +12,17 @@ const MAX_LIST_LIMIT: usize = 50;
 const MAX_PROPOSALS_IN_READ_BYTES: usize = 2_400;
 const MAX_ECHOED_QUERY_JSON_BYTES: usize = 512;
 
+fn format_version_line() -> String {
+    format!("{SERVER_NAME}-mcp {SERVER_VERSION}")
+}
+
 fn main() {
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if cli_args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("{}", format_version_line());
+        return;
+    }
+
     let vault_dir = parse_vault_dir_from_slice(&cli_args);
     let store = match vault_dir {
         Some(path) => VaultStore::open(path),
@@ -90,21 +99,18 @@ fn parse_vault_dir_from_slice(args: &[String]) -> Option<PathBuf> {
 }
 
 fn parse_proposal_kind_cli(raw: &str) -> Result<ProposalKind, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "insight" => Ok(ProposalKind::Insight),
-        "task" => Ok(ProposalKind::Task),
-        "link" => Ok(ProposalKind::Link),
-        "cleanup" => Ok(ProposalKind::Cleanup),
-        "title" => Ok(ProposalKind::Title),
-        other => Err(format!(
-            "Invalid --kind '{other}'. Expected: insight, task, link, cleanup, title."
-        )),
-    }
+    ProposalKind::parse_strict(raw).ok_or_else(|| {
+        format!(
+            "Invalid --kind '{}'. Expected: insight, task, link, cleanup, title.",
+            raw.trim()
+        )
+    })
 }
 
 /// Safe Rust-owned CLI proposal bridge (`engram-mcp.exe --cli propose ...`).
-/// Strictly enforces Wall 5 (`● Live` only) via `VaultStore::add_proposal`, skipping cleanly
-/// when no matching Live note exists without ever touching private Local notes.
+/// Strictly enforces Wall 5 (`● Live` only) atomically inside `VaultStore::add_proposal`'s
+/// IMMEDIATE transaction, skipping cleanly when no matching Live note exists without ever
+/// touching private Local notes.
 fn execute_cli_propose(
     store: &VaultStore,
     workspace: Option<&str>,
@@ -118,55 +124,63 @@ fn execute_cli_propose(
     if trimmed_content.is_empty() {
         return Err("Missing non-empty --content".to_string());
     }
-    let target_id = if let Some(nid) = note_id.map(str::trim).filter(|s| !s.is_empty()) {
-        match store.get_note(nid) {
-            Ok(n) if n.is_live_now() => n.id,
-            Ok(_) => {
-                return Ok(json!({
-                    "queued": false,
-                    "skipped": true,
-                    "reason": "note_is_local_private",
-                    "note_id": nid
-                }));
-            }
-            Err(_) => {
-                return Ok(json!({
-                    "queued": false,
-                    "skipped": true,
-                    "reason": "note_not_found",
-                    "note_id": nid
-                }));
-            }
-        }
-    } else {
-        let ws_filter = workspace.map(str::trim).filter(|s| !s.is_empty());
-        let live_notes = store
-            .list_notes(ws_filter, true)
-            .map_err(|e| format!("list_notes failed: {e}"))?;
-        let Some(best) = live_notes.into_iter().next() else {
-            return Ok(json!({
-                "queued": false,
-                "skipped": true,
-                "reason": "no_matching_live_note",
-                "workspace": ws_filter
-            }));
-        };
-        best.id
-    };
-
     let eff_author = if author.trim().is_empty() {
         "Connectome"
     } else {
         author.trim()
     };
-    let proposal = store
-        .add_proposal(&target_id, eff_author, kind, trimmed_content)
-        .map_err(|e| format!("add_proposal failed: {e}"))?;
+
+    if let Some(nid) = note_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return match store.add_proposal(nid, eff_author, kind, trimmed_content) {
+            Ok(proposal) => Ok(json!({
+                "queued": true,
+                "skipped": false,
+                "note_id": nid,
+                "proposal": proposal
+            })),
+            Err(VaultError::NoteNotLive(_)) => Ok(json!({
+                "queued": false,
+                "skipped": true,
+                "reason": "note_is_local_private",
+                "note_id": nid
+            })),
+            Err(VaultError::NoteNotFound(_)) => Ok(json!({
+                "queued": false,
+                "skipped": true,
+                "reason": "note_not_found",
+                "note_id": nid
+            })),
+            Err(e) => Err(format!("add_proposal failed: {e}")),
+        };
+    }
+
+    let ws_filter = workspace.map(str::trim).filter(|s| !s.is_empty());
+    let live_notes = store
+        .list_notes(ws_filter, true)
+        .map_err(|e| format!("list_notes failed: {e}"))?;
+    for candidate in live_notes {
+        match store.add_proposal(&candidate.id, eff_author, kind, trimmed_content) {
+            Ok(proposal) => {
+                return Ok(json!({
+                    "queued": true,
+                    "skipped": false,
+                    "note_id": candidate.id,
+                    "proposal": proposal
+                }));
+            }
+            Err(VaultError::NoteNotLive(_)) | Err(VaultError::NoteNotFound(_)) => {
+                // Candidate transitioned to Local or was deleted concurrently; try next Live note.
+                continue;
+            }
+            Err(e) => return Err(format!("add_proposal failed: {e}")),
+        }
+    }
+
     Ok(json!({
-        "queued": true,
-        "skipped": false,
-        "note_id": target_id,
-        "proposal": proposal
+        "queued": false,
+        "skipped": true,
+        "reason": "no_matching_live_note",
+        "workspace": ws_filter
     }))
 }
 
@@ -240,25 +254,38 @@ fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
         i += 1;
     }
 
-    if subcmd != "propose" {
-        eprintln!("Usage: engram-mcp --cli propose [--vault <dir>] [--workspace <ws>] [--note-id <id>] [--kind insight|task|link|cleanup|title] [--author <name>] --content <text>");
-        return 2;
-    }
-    match execute_cli_propose(
-        store,
-        workspace.as_deref(),
-        note_id.as_deref(),
-        &kind,
-        &author,
-        &content,
-    ) {
-        Ok(val) => {
-            println!("{}", serialize_compact(&val));
+    match subcmd.as_str() {
+        "doctor" => {
+            let info = json!({
+                "ok": true,
+                "name": format!("{SERVER_NAME}-mcp"),
+                "version": SERVER_VERSION,
+                "protocolVersion": DEFAULT_PROTOCOL_VERSION,
+                "vault": store.root().to_string_lossy(),
+            });
+            println!("{}", serialize_compact(&info));
             0
         }
-        Err(err) => {
-            eprintln!("[engram-mcp --cli propose] {err}");
-            1
+        "propose" => match execute_cli_propose(
+            store,
+            workspace.as_deref(),
+            note_id.as_deref(),
+            &kind,
+            &author,
+            &content,
+        ) {
+            Ok(val) => {
+                println!("{}", serialize_compact(&val));
+                0
+            }
+            Err(err) => {
+                eprintln!("[engram-mcp --cli propose] {err}");
+                1
+            }
+        },
+        _ => {
+            eprintln!("Usage: engram-mcp [--version] | --cli doctor [--vault <dir>] | --cli propose [--vault <dir>] [--workspace <ws>] [--note-id <id>] [--kind insight|task|link|cleanup|title] [--author <name>] --content <text>");
+            2
         }
     }
 }
@@ -679,23 +706,32 @@ fn handle_tools_call(store: &VaultStore, params: &Value) -> Result<Value, (i64, 
                 .get("source")
                 .and_then(Value::as_str)
                 .unwrap_or("Antigravity");
-            let kind = args
-                .get("kind")
-                .and_then(Value::as_str)
-                .map(ProposalKind::parse)
-                .unwrap_or(ProposalKind::Insight);
-
-            let note = store
-                .get_note(note_id)
-                .map_err(|e| (-32000, e.to_string()))?;
-            if !note.is_live_now() {
-                return Ok(tool_error(
-                    "Target note is marked Local (private). Only Live notes accept agent proposals.",
-                ));
-            }
+            let kind = match args.get("kind") {
+                None | Some(Value::Null) => ProposalKind::Insight,
+                Some(Value::String(raw)) => ProposalKind::parse_strict(raw).ok_or_else(|| {
+                    (
+                        -32602,
+                        format!(
+                            "Invalid argument 'kind': '{raw}'. Expected one of: insight, task, link, cleanup, title."
+                        ),
+                    )
+                })?,
+                Some(_) => {
+                    return Err((
+                        -32602,
+                        "Invalid argument 'kind': expected string (insight, task, link, cleanup, title)."
+                            .to_string(),
+                    ));
+                }
+            };
 
             let proposal = match store.add_proposal(note_id, source, kind, content) {
                 Ok(p) => p,
+                Err(VaultError::NoteNotLive(_)) => {
+                    return Ok(tool_error(
+                        "Target note is marked Local (private). Only Live notes accept agent proposals.",
+                    ));
+                }
                 Err(VaultError::InvalidProposal(msg)) => return Ok(tool_error(&msg)),
                 Err(err) => return Err((-32000, err.to_string())),
             };
@@ -706,10 +742,26 @@ fn handle_tools_call(store: &VaultStore, params: &Value) -> Result<Value, (i64, 
                 .get("note_id")
                 .and_then(Value::as_str)
                 .ok_or((-32602, "Missing required argument: note_id".to_string()))?;
-            let status = args
-                .get("status")
-                .and_then(Value::as_str)
-                .map(ProposalStatus::parse);
+            let status = match args.get("status") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(raw)) => Some(ProposalStatus::parse_strict(raw).ok_or_else(
+                    || {
+                        (
+                            -32602,
+                            format!(
+                                "Invalid argument 'status': '{raw}'. Expected one of: pending, accepted, dismissed."
+                            ),
+                        )
+                    },
+                )?),
+                Some(_) => {
+                    return Err((
+                        -32602,
+                        "Invalid argument 'status': expected string (pending, accepted, dismissed)."
+                            .to_string(),
+                    ));
+                }
+            };
             let offset = args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
             let limit = (args
                 .get("limit")
@@ -1668,7 +1720,15 @@ mod tests {
             .create_note(
                 Some("# Ephemeral Expired\n\nCommon token ZEBRA_KEY expired secret.\n".into()),
                 Some("demo-ws".into()),
-                false,
+                true,
+            )
+            .unwrap();
+        store
+            .add_proposal(
+                &eph_expired.id,
+                "local-seed",
+                ProposalKind::Insight,
+                "PRIVATE_WHISPER",
             )
             .unwrap();
         let eph_expired = store
@@ -1686,12 +1746,45 @@ mod tests {
             .create_note(
                 Some("# Clean Private\n\nCommon token ZEBRA_KEY diary.\n".into()),
                 None,
-                false,
+                true,
+            )
+            .unwrap();
+        store
+            .add_proposal(
+                &clean_priv.id,
+                "local-seed",
+                ProposalKind::Insight,
+                "PRIVATE_WHISPER",
+            )
+            .unwrap();
+        let clean_priv = store
+            .update_note(
+                &clean_priv.id,
+                UpdateNotePatch {
+                    live: Some(false),
+                    ..Default::default()
+                },
             )
             .unwrap();
 
-        // UTF-8 BOM private note on disk
+        // Seed disk-authored notes while Live so they carry a pre-existing whisper, then
+        // transition each to its private on-disk representation (BOM / raw / indented YAML)
+        // so engram_list_proposals is falsified AND direct add_proposal rejects them afterward.
         let bom_id = "bom_private_note";
+        let raw_id = "raw_no_frontmatter";
+        let indented_id = "indented_yaml_priv";
+        for disk_id in [bom_id, raw_id, indented_id] {
+            fs::write(
+                dir.path().join(format!("{disk_id}.md")),
+                format!("---\nid: {disk_id}\nlive: true\n---\n\n# Seed\n"),
+            )
+            .unwrap();
+            store
+                .add_proposal(disk_id, "local-seed", ProposalKind::Insight, "PRIVATE_WHISPER")
+                .unwrap();
+        }
+
+        // UTF-8 BOM private note on disk
         fs::write(
             dir.path().join(format!("{bom_id}.md")),
             "\u{FEFF}---  \nid: bom_private_note\nlive: false\n--- \n\n# BOM Private\n\nCommon token ZEBRA_KEY bom secret.\n",
@@ -1699,7 +1792,6 @@ mod tests {
         .unwrap();
 
         // Missing-frontmatter note on disk (must fail CLOSED)
-        let raw_id = "raw_no_frontmatter";
         fs::write(
             dir.path().join(format!("{raw_id}.md")),
             "# Raw Private\n\nCommon token ZEBRA_KEY raw secret.\n",
@@ -1707,7 +1799,6 @@ mod tests {
         .unwrap();
 
         // Indented YAML block scalar containing `  live: true` MUST remain private!
-        let indented_id = "indented_yaml_priv";
         fs::write(
             dir.path().join(format!("{indented_id}.md")),
             "---\nid: indented_yaml_priv\nlive: false\nnotes: |\n  live: true\n  live_until: \"2099-01-01T00:00:00Z\"\n---\n\n# Indented Secret\n\nCommon token ZEBRA_KEY indented secret.\n",
@@ -1716,7 +1807,6 @@ mod tests {
 
         store.sync_from_disk().unwrap();
 
-        // Attach proposals to every private note via store so engram_list_proposals is truly falsified
         let private_ids = [
             eph_expired.id.as_str(),
             clean_priv.id.as_str(),
@@ -1725,9 +1815,18 @@ mod tests {
             indented_id,
         ];
         for pid in &private_ids {
-            store
-                .add_proposal(pid, "local-seed", ProposalKind::Insight, "PRIVATE_WHISPER")
-                .unwrap();
+            assert_eq!(
+                store.list_proposals(pid, None).unwrap().len(),
+                1,
+                "pre-existing whisper must survive Live->Local transition for {pid}"
+            );
+            assert!(
+                matches!(
+                    store.add_proposal(pid, "direct-bypass", ProposalKind::Insight, "DENIED"),
+                    Err(VaultError::NoteNotLive(_))
+                ),
+                "VaultStore::add_proposal must enforce Wall 5 directly inside Immediate tx for {pid}"
+            );
         }
         let live_ids = [live_note.id.as_str(), eph_active.id.as_str()];
 
@@ -2065,6 +2164,33 @@ mod tests {
             Some(Some("2026-12-08T12:00:00Z".to_string()))
         );
         assert_eq!(p_val.workspace, Some(Some("engram".to_string())));
+
+        // Round-trip idempotence across all three tri-state regimes:
+        // None ("leave untouched") must omit keys rather than emitting null (which would clear!).
+        for orig in [
+            UpdateNotePatch::default(),
+            UpdateNotePatch {
+                live: Some(false),
+                ..Default::default()
+            },
+            UpdateNotePatch {
+                live_until: Some(None),
+                workspace: Some(None),
+                ..Default::default()
+            },
+            UpdateNotePatch {
+                body: Some("hi".into()),
+                live: Some(true),
+                live_until: Some(Some("2026-12-08T12:00:00Z".into())),
+                workspace: Some(Some("engram".into())),
+                pinned: Some(true),
+            },
+        ] {
+            let wire = serde_json::to_string(&orig).unwrap();
+            let rt: UpdateNotePatch = serde_json::from_str(&wire).unwrap();
+            assert_eq!(rt, orig, "UpdateNotePatch round-trip mutated wire={wire}");
+        }
+        assert_eq!(serde_json::to_string(&UpdateNotePatch::default()).unwrap(), "{}");
     }
 
     #[test]
@@ -2234,5 +2360,101 @@ mod tests {
         assert_eq!(ok_prop["queued"], true);
         assert_eq!(ok_prop["skipped"], false);
         assert_eq!(ok_prop["note_id"], live_note.id);
+    }
+
+    #[test]
+    fn mcp_strictly_rejects_unknown_kind_and_status_with_32602() {
+        let dir = TempDir::new().unwrap();
+        let store = VaultStore::open(dir.path()).unwrap();
+        let live_note = store
+            .create_note(Some("# Enum Check\n\nBody.".into()), Some("engram".into()), true)
+            .unwrap();
+
+        // Unknown / empty / non-string `kind` in engram_propose_block MUST return JSON-RPC -32602
+        for bad_kind in [json!("bogus"), json!(""), json!(123), json!(true)] {
+            let resp = call_tool(
+                &store,
+                "engram_propose_block",
+                json!({"note_id": live_note.id, "content": "Valid text", "kind": bad_kind}),
+            );
+            assert_eq!(
+                resp["error"]["code"], -32602,
+                "expected -32602 for bad kind {bad_kind:?}, got {resp}"
+            );
+        }
+        assert!(
+            store.list_proposals(&live_note.id, None).unwrap().is_empty(),
+            "rejected invalid kind must not insert any proposal"
+        );
+
+        // Omitted or null `kind` defaults to insight; explicit valid kinds succeed
+        let default_resp = parse_tool_json(&call_tool(
+            &store,
+            "engram_propose_block",
+            json!({"note_id": live_note.id, "content": "Default kind item"}),
+        ));
+        assert_eq!(default_resp["proposal"]["kind"], "insight");
+
+        let null_kind_resp = parse_tool_json(&call_tool(
+            &store,
+            "engram_propose_block",
+            json!({"note_id": live_note.id, "content": "Null kind item", "kind": null}),
+        ));
+        assert_eq!(null_kind_resp["proposal"]["kind"], "insight");
+
+        let task_resp = parse_tool_json(&call_tool(
+            &store,
+            "engram_propose_block",
+            json!({"note_id": live_note.id, "content": "Explicit task", "kind": "TASK"}),
+        ));
+        assert_eq!(task_resp["proposal"]["kind"], "task");
+
+        // Unknown / empty / non-string `status` in engram_list_proposals MUST return JSON-RPC -32602
+        for bad_status in [json!("bogus"), json!(""), json!(42), json!(false)] {
+            let resp = call_tool(
+                &store,
+                "engram_list_proposals",
+                json!({"note_id": live_note.id, "status": bad_status}),
+            );
+            assert_eq!(
+                resp["error"]["code"], -32602,
+                "expected -32602 for bad status {bad_status:?}, got {resp}"
+            );
+        }
+
+        // Omitted, null, and valid statuses succeed
+        for valid_args in [
+            json!({"note_id": live_note.id}),
+            json!({"note_id": live_note.id, "status": null}),
+            json!({"note_id": live_note.id, "status": "pending"}),
+            json!({"note_id": live_note.id, "status": "ACCEPTED"}),
+            json!({"note_id": live_note.id, "status": "dismissed"}),
+        ] {
+            let data = parse_tool_json(&call_tool(&store, "engram_list_proposals", valid_args));
+            assert_eq!(data["noteId"], live_note.id);
+        }
+
+        // CLI propose also strictly rejects unknown kind
+        assert!(execute_cli_propose(
+            &store,
+            None,
+            Some(&live_note.id),
+            "bogus",
+            "Connectome",
+            "Text"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn cli_version_and_doctor_smoke_checks() {
+        let ver = format_version_line();
+        assert!(ver.starts_with("engram-mcp "), "unexpected version line: {ver}");
+        assert!(ver.contains(SERVER_VERSION));
+
+        let dir = TempDir::new().unwrap();
+        let store = VaultStore::open(dir.path()).unwrap();
+        let rc = run_cli_mode(&store, &["--cli".to_string(), "doctor".to_string()]);
+        assert_eq!(rc, 0);
     }
 }

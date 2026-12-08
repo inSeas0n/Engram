@@ -135,14 +135,32 @@ impl ProposalKind {
         }
     }
 
-    pub fn parse(value: &str) -> Self {
+    pub fn parse_strict(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "task" => ProposalKind::Task,
-            "link" => ProposalKind::Link,
-            "cleanup" => ProposalKind::Cleanup,
-            "title" => ProposalKind::Title,
-            _ => ProposalKind::Insight,
+            "insight" => Some(ProposalKind::Insight),
+            "task" => Some(ProposalKind::Task),
+            "link" => Some(ProposalKind::Link),
+            "cleanup" => Some(ProposalKind::Cleanup),
+            "title" => Some(ProposalKind::Title),
+            _ => None,
         }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        Self::parse_strict(value).unwrap_or(ProposalKind::Insight)
+    }
+}
+
+impl std::str::FromStr for ProposalKind {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_strict(s).ok_or_else(|| {
+            format!(
+                "Invalid proposal kind '{}'. Expected: insight, task, link, cleanup, title.",
+                s.trim()
+            )
+        })
     }
 }
 
@@ -163,12 +181,30 @@ impl ProposalStatus {
         }
     }
 
-    pub fn parse(value: &str) -> Self {
+    pub fn parse_strict(value: &str) -> Option<Self> {
         match value.trim().to_ascii_lowercase().as_str() {
-            "accepted" => ProposalStatus::Accepted,
-            "dismissed" => ProposalStatus::Dismissed,
-            _ => ProposalStatus::Pending,
+            "pending" => Some(ProposalStatus::Pending),
+            "accepted" => Some(ProposalStatus::Accepted),
+            "dismissed" => Some(ProposalStatus::Dismissed),
+            _ => None,
         }
+    }
+
+    pub fn parse(value: &str) -> Self {
+        Self::parse_strict(value).unwrap_or(ProposalStatus::Pending)
+    }
+}
+
+impl std::str::FromStr for ProposalStatus {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Self::parse_strict(s).ok_or_else(|| {
+            format!(
+                "Invalid proposal status '{}'. Expected: pending, accepted, dismissed.",
+                s.trim()
+            )
+        })
     }
 }
 
@@ -193,15 +229,26 @@ where
     Option::<String>::deserialize(deserializer).map(Some)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateNotePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live: Option<bool>,
-    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
     pub live_until: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_optional_nullable")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_optional_nullable"
+    )]
     pub workspace: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned: Option<bool>,
 }
 
@@ -249,5 +296,24 @@ mod tests {
         };
         assert!(!bad_meta.live_until_active(now));
         assert!(!bad_meta.is_live_at(now));
+    }
+
+    #[test]
+    fn strict_proposal_kind_and_status_parsing() {
+        assert_eq!(ProposalKind::parse_strict("insight"), Some(ProposalKind::Insight));
+        assert_eq!(ProposalKind::parse_strict("  TASK "), Some(ProposalKind::Task));
+        assert_eq!(ProposalKind::parse_strict("link"), Some(ProposalKind::Link));
+        assert_eq!(ProposalKind::parse_strict("cleanup"), Some(ProposalKind::Cleanup));
+        assert_eq!(ProposalKind::parse_strict("title"), Some(ProposalKind::Title));
+        assert_eq!(ProposalKind::parse_strict("bogus"), None);
+        assert_eq!(ProposalKind::parse_strict(""), None);
+        assert!("bogus".parse::<ProposalKind>().is_err());
+
+        assert_eq!(ProposalStatus::parse_strict("pending"), Some(ProposalStatus::Pending));
+        assert_eq!(ProposalStatus::parse_strict(" ACCEPTED "), Some(ProposalStatus::Accepted));
+        assert_eq!(ProposalStatus::parse_strict("dismissed"), Some(ProposalStatus::Dismissed));
+        assert_eq!(ProposalStatus::parse_strict("unknown"), None);
+        assert_eq!(ProposalStatus::parse_strict(""), None);
+        assert!("unknown".parse::<ProposalStatus>().is_err());
     }
 }
