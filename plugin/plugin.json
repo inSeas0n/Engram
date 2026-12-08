@@ -1,0 +1,13 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "engram",
+  "displayName": "Engram",
+  "version": "1.0.0",
+  "description": "Engram — local-first working-memory scratchpad & quiet margin whispers companion for Antigravity: read Live Markdown notes over MCP, search SQLite FTS5, and send non-destructive margin proposals.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Read my current Live Engram notes and summarize open checklist items",
+    "Search my Engram vault for architecture constraints on this workspace",
+    "Review my Live scratchpad and send a quiet margin whisper with missing edge cases"
+  ]
+}

@@ -1,0 +1,615 @@
+@import "tailwindcss";
+
+@property --rainbow-angle {
+  syntax: "<angle>";
+  initial-value: 125deg;
+  inherits: false;
+}
+
+@keyframes rainbowAngleFlow {
+  from {
+    --rainbow-angle: 0deg;
+  }
+  to {
+    --rainbow-angle: 360deg;
+  }
+}
+
+@keyframes livePulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.62;
+    transform: scale(0.86);
+  }
+}
+
+/* ==========================================================================
+   ENGRAM — MATERIAL 3 EXPRESSIVE + GOOGLE 4-COLOR SEMANTIC TOKENS
+   ========================================================================== */
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  /* Google 4-Color Semantic System */
+  --g-blue: #4285f4;
+  --g-blue-ink: #1a73e8;
+  --g-blue-container: #e8f0fe;
+  --g-blue-outline: #aecbfa;
+  --g-on-blue: #ffffff;
+
+  --g-red: #ea4335;
+  --g-red-ink: #c5221f;
+  --g-red-container: #fce8e6;
+  --g-red-outline: #f6aea9;
+
+  --g-yellow: #fbbc04;
+  --g-yellow-ink: #a65e00;
+  --g-yellow-container: #fef7e0;
+  --g-yellow-outline: #fde293;
+
+  --g-green: #34a853;
+  --g-green-ink: #137333;
+  --g-green-container: #e6f4ea;
+  --g-green-outline: #a8dab5;
+
+  --g-violet-ink: #5e35b1;
+  --g-violet-container: #f3e8fd;
+  --g-violet-outline: #d7aefb;
+
+  --g-rainbow: linear-gradient(90deg, #4285f4 0%, #ea4335 34%, #fbbc04 68%, #34a853 100%);
+  --g-crown-rainbow: linear-gradient(
+    90deg,
+    #297cff 0%,
+    #4285f4 22%,
+    #ea4335 46%,
+    #f9ab00 72%,
+    #1ea355 100%
+  );
+  --g-rainbow-blocks: linear-gradient(
+    90deg,
+    #4285f4 0 25%,
+    #ea4335 25% 50%,
+    #fbbc04 50% 75%,
+    #34a853 75% 100%
+  );
+  --g-ai-conic: conic-gradient(
+    from var(--rainbow-angle),
+    #4285f4,
+    #7c4dff,
+    #ec407a,
+    #ea4335,
+    #fbbc04,
+    #34a853,
+    #4285f4
+  );
+
+  /* M3 5-Tier Tonal Surface Hierarchy */
+  --md-surface: #ffffff;
+  --md-surface-lowest: #ffffff;
+  --md-surface-low: #f8f9fa;
+  --md-surface-container: #f1f3f4;
+  --md-surface-high: #e8eaed;
+  --md-surface-highest: #dde3ea;
+
+  --md-on-surface: #202124;
+  --md-on-surface-variant: #3c4043;
+  --md-on-surface-muted: #5f6368;
+  --md-on-surface-subtle: #80868b;
+  --md-outline-variant: #e0e3e7;
+  --md-outline-strong: #dadce0;
+
+  --md-scrim: rgba(32, 33, 36, 0.22);
+  --md-elevation-sheet: 0 10px 32px rgba(32, 33, 36, 0.14), 0 2px 6px rgba(32, 33, 36, 0.08);
+  --md-elevation-pop: 0 8px 24px rgba(32, 33, 36, 0.13), 0 1px 4px rgba(32, 33, 36, 0.07);
+
+  /* M3 Expressive Shape & Motion Physics */
+  --md-shape-xs: 6px;
+  --md-shape-sm: 10px;
+  --md-shape-md: 14px;
+  --md-shape-lg: 18px;
+  --md-shape-xl: 22px;
+  --md-shape-full: 9999px;
+
+  --md-spring-fast: cubic-bezier(0.22, 1.18, 0.36, 1);
+  --md-effects: cubic-bezier(0.2, 0, 0, 1);
+
+  --font-sans: "Roboto Flex", "Google Sans", "Segoe UI Variable Text", Roboto, -apple-system,
+    BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --font-serif: "Newsreader", Georgia, Cambria, "Times New Roman", serif;
+  --font-mono: "Roboto Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Consolas, monospace;
+}
+
+:root[data-theme="dark"] {
+  color-scheme: dark;
+
+  --g-blue: #8ab4f8;
+  --g-blue-ink: #8ab4f8;
+  --g-blue-container: rgba(138, 180, 248, 0.14);
+  --g-blue-outline: rgba(138, 180, 248, 0.32);
+  --g-on-blue: #131314;
+
+  --g-red: #f28b82;
+  --g-red-ink: #f28b82;
+  --g-red-container: rgba(242, 139, 130, 0.15);
+  --g-red-outline: rgba(242, 139, 130, 0.32);
+
+  --g-yellow: #fdd663;
+  --g-yellow-ink: #fdd663;
+  --g-yellow-container: rgba(253, 214, 99, 0.14);
+  --g-yellow-outline: rgba(253, 214, 99, 0.3);
+
+  --g-green: #81c995;
+  --g-green-ink: #81c995;
+  --g-green-container: rgba(129, 201, 149, 0.14);
+  --g-green-outline: rgba(129, 201, 149, 0.3);
+
+  --g-violet-ink: #d0bcff;
+  --g-violet-container: rgba(208, 188, 255, 0.14);
+  --g-violet-outline: rgba(208, 188, 255, 0.3);
+
+  --g-rainbow: linear-gradient(90deg, #8ab4f8 0%, #f28b82 34%, #fdd663 68%, #81c995 100%);
+  --g-crown-rainbow: linear-gradient(
+    90deg,
+    #3d8bff 0%,
+    #5294ff 22%,
+    #f25548 46%,
+    #fbbc04 72%,
+    #34b861 100%
+  );
+  --g-rainbow-blocks: linear-gradient(
+    90deg,
+    #8ab4f8 0 25%,
+    #f28b82 25% 50%,
+    #fdd663 50% 75%,
+    #81c995 75% 100%
+  );
+  --g-ai-conic: conic-gradient(
+    from var(--rainbow-angle),
+    #8ab4f8,
+    #d0bcff,
+    #f48fb1,
+    #f28b82,
+    #fdd663,
+    #81c995,
+    #8ab4f8
+  );
+
+  --md-surface: #131314;
+  --md-surface-lowest: #1a1b1d;
+  --md-surface-low: #1e1f20;
+  --md-surface-container: #282a2c;
+  --md-surface-high: #333537;
+  --md-surface-highest: #3c4043;
+
+  --md-on-surface: #e8eaed;
+  --md-on-surface-variant: #c4c7c5;
+  --md-on-surface-muted: #9aa0a6;
+  --md-on-surface-subtle: #6e7278;
+  --md-outline-variant: #34363a;
+  --md-outline-strong: #444746;
+
+  --md-scrim: rgba(0, 0, 0, 0.48);
+  --md-elevation-sheet: 0 14px 38px rgba(0, 0, 0, 0.52), 0 2px 8px rgba(0, 0, 0, 0.36);
+  --md-elevation-pop: 0 10px 28px rgba(0, 0, 0, 0.48), 0 1px 4px rgba(0, 0, 0, 0.34);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  background: var(--md-surface);
+  color: var(--md-on-surface);
+  font-family: var(--font-sans);
+  font-optical-sizing: auto;
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+/* ==========================================================================
+   APP SHELL & GOOGLE 4-COLOR LIVE CROWN
+   ========================================================================== */
+.app-shell {
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--md-surface);
+  border: 1px solid var(--md-outline-variant);
+  border-top: 0;
+  position: relative;
+  transition: background 220ms var(--md-effects), color 220ms var(--md-effects),
+    border-color 220ms var(--md-effects);
+}
+
+.rainbow-crown {
+  height: 3.5px;
+  width: 100%;
+  flex: 0 0 auto;
+  background: var(--g-crown-rainbow);
+  opacity: 1;
+  box-shadow: 0 1px 6px rgba(66, 133, 244, 0.22);
+  transition: opacity 220ms var(--md-effects), box-shadow 220ms var(--md-effects),
+    filter 220ms var(--md-effects);
+}
+
+.app-shell[data-live="false"] .rainbow-crown {
+  opacity: 0.68;
+  filter: saturate(0.88);
+  box-shadow: none;
+}
+
+.app-shell[data-zen="true"] .rainbow-crown {
+  opacity: 0.55;
+  box-shadow: none;
+}
+
+/* Zen & Unfocused Chrome Fade */
+.chrome-bar {
+  transition: opacity 220ms var(--md-effects), background-color 180ms var(--md-effects);
+}
+
+.app-shell[data-dim-chrome="true"] .chrome-bar {
+  opacity: 0.24;
+}
+
+.app-shell[data-dim-chrome="true"] .chrome-bar:hover,
+.app-shell[data-dim-chrome="true"] .chrome-bar:focus-within {
+  opacity: 1;
+}
+
+/* M3 Expressive Interactive Controls */
+.m3-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: var(--md-shape-full);
+  background: transparent;
+  color: var(--md-on-surface-muted);
+  cursor: pointer;
+  transition: background-color 160ms var(--md-effects), color 160ms var(--md-effects),
+    border-radius 220ms var(--md-spring-fast), transform 180ms var(--md-spring-fast);
+}
+
+.m3-icon-btn:hover {
+  background: var(--md-surface-container);
+  color: var(--md-on-surface);
+}
+
+.m3-icon-btn:active {
+  transform: scale(0.93);
+}
+
+.m3-icon-btn[data-active="true"] {
+  border-radius: var(--md-shape-sm);
+  background: var(--g-blue-container);
+  color: var(--g-blue-ink);
+}
+
+.m3-chip {
+  border: 1px solid transparent;
+  border-radius: var(--md-shape-full);
+  cursor: pointer;
+  transition: background-color 160ms var(--md-effects), color 160ms var(--md-effects),
+    border-color 160ms var(--md-effects), border-radius 240ms var(--md-spring-fast),
+    transform 180ms var(--md-spring-fast);
+}
+
+.m3-chip:active {
+  transform: scale(0.96);
+}
+
+.m3-chip[data-morphed="true"] {
+  border-radius: var(--md-shape-sm);
+}
+
+.live-dot-pulse {
+  animation: livePulse 2.8s ease-in-out infinite;
+}
+
+/* Flowing AI Whisper Highlight Card (only on insight kind) */
+.whisper-card-ai {
+  position: relative;
+  isolation: isolate;
+}
+
+.whisper-card-ai::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  padding: 1.25px;
+  background: var(--g-ai-conic);
+  opacity: 0.45;
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  pointer-events: none;
+  animation: rainbowAngleFlow 7s linear infinite;
+}
+
+/* Reduced Motion Invariants */
+@media (prefers-reduced-motion: reduce) {
+  .live-dot-pulse,
+  .whisper-card-ai::before {
+    animation: none !important;
+  }
+  .m3-icon-btn,
+  .m3-chip,
+  .chrome-bar,
+  .rainbow-crown {
+    transition-duration: 0.01ms !important;
+  }
+}
+
+.app-shell[data-reduced-motion="true"] .live-dot-pulse,
+.app-shell[data-reduced-motion="true"] .whisper-card-ai::before {
+  animation: none !important;
+}
+
+.app-shell[data-reduced-motion="true"] .m3-icon-btn,
+.app-shell[data-reduced-motion="true"] .m3-chip,
+.app-shell[data-reduced-motion="true"] .chrome-bar,
+.app-shell[data-reduced-motion="true"] .rainbow-crown {
+  transition-duration: 0.01ms !important;
+}
+
+/* Slim Scrollbar */
+.slim-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--md-outline-strong) transparent;
+}
+
+.slim-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.slim-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.slim-scroll::-webkit-scrollbar-thumb {
+  background: var(--md-outline-strong);
+  border-radius: 9999px;
+}
+
+/* ==========================================================================
+   WRITING CANVAS — VARIABLE TYPOGRAPHY & LIVE MARKDOWN (TIPTAP)
+   ========================================================================== */
+.app-shell {
+  --canvas-font: var(--font-sans);
+  --canvas-size: 14.25px;
+  --canvas-lh: 1.68;
+}
+
+.app-shell[data-font="serif"] {
+  --canvas-font: var(--font-serif);
+  --canvas-lh: 1.72;
+}
+
+.app-shell[data-density="compact"] {
+  --canvas-size: 13.25px;
+  --canvas-lh: 1.6;
+}
+
+.app-shell[data-density="large"] {
+  --canvas-size: 15.75px;
+  --canvas-lh: 1.74;
+}
+
+.note-canvas .ProseMirror {
+  outline: none;
+  min-height: 100%;
+  font-family: var(--canvas-font);
+  font-size: var(--canvas-size);
+  line-height: var(--canvas-lh);
+  font-weight: 410;
+  color: var(--md-on-surface);
+  word-wrap: break-word;
+}
+
+.note-canvas .ProseMirror > *:first-child {
+  margin-top: 0;
+}
+
+.note-canvas .ProseMirror h1 {
+  font-family: var(--canvas-font);
+  font-size: 1.32em;
+  font-weight: 620;
+  letter-spacing: -0.024em;
+  line-height: 1.28;
+  margin: 0 0 0.72rem;
+  color: var(--md-on-surface);
+}
+
+.note-canvas .ProseMirror h2 {
+  font-family: var(--canvas-font);
+  font-size: 1.09em;
+  font-weight: 600;
+  letter-spacing: -0.016em;
+  line-height: 1.35;
+  margin: 1.15rem 0 0.45rem;
+  color: var(--md-on-surface);
+}
+
+.note-canvas .ProseMirror h3 {
+  font-family: var(--canvas-font);
+  font-size: 0.96em;
+  font-weight: 600;
+  line-height: 1.4;
+  margin: 0.95rem 0 0.35rem;
+  color: var(--md-on-surface-variant);
+}
+
+.note-canvas .ProseMirror p {
+  margin: 0 0 0.62rem;
+}
+
+.note-canvas .ProseMirror strong {
+  font-weight: 620;
+  color: var(--md-on-surface);
+}
+
+.note-canvas .ProseMirror p.is-editor-empty:first-child::before {
+  content: attr(data-placeholder);
+  float: left;
+  color: var(--md-on-surface-subtle);
+  pointer-events: none;
+  height: 0;
+}
+
+.note-canvas .ProseMirror ul:not([data-type="taskList"]),
+.note-canvas .ProseMirror ol {
+  padding-left: 1.25rem;
+  margin: 0.28rem 0 0.68rem;
+}
+
+.note-canvas .ProseMirror ul:not([data-type="taskList"]) {
+  list-style-type: disc;
+}
+
+.note-canvas .ProseMirror ol {
+  list-style-type: decimal;
+}
+
+.note-canvas .ProseMirror li {
+  margin: 0.18rem 0;
+}
+
+.note-canvas .ProseMirror li::marker {
+  color: var(--md-on-surface-muted);
+}
+
+.note-canvas .ProseMirror li > p {
+  margin: 0;
+}
+
+/* Interactive GFM Task List — M3 Expressive Checkboxes */
+.note-canvas .ProseMirror ul[data-type="taskList"] {
+  list-style: none;
+  padding-left: 0;
+  margin: 0.4rem 0 0.78rem;
+}
+
+.note-canvas .ProseMirror ul[data-type="taskList"] li {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  margin: 0.34rem 0;
+}
+
+.note-canvas .ProseMirror ul[data-type="taskList"] li > label {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  margin-top: 0.25rem;
+  user-select: none;
+}
+
+.note-canvas .ProseMirror ul[data-type="taskList"] li > label input[type="checkbox"] {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 5px;
+  border: 1.6px solid var(--md-outline-strong);
+  background: transparent;
+  cursor: pointer;
+  display: grid;
+  place-items: center;
+  transition: background-color 160ms var(--md-effects), border-color 160ms var(--md-effects),
+    transform 180ms var(--md-spring-fast);
+}
+
+.note-canvas .ProseMirror ul[data-type="taskList"] li > label input[type="checkbox"]:hover {
+  border-color: var(--g-blue-ink);
+  background: var(--g-blue-container);
+}
+
+.note-canvas .ProseMirror ul[data-type="taskList"] li > label input[type="checkbox"]:checked {
+  background: var(--g-blue-ink);
+  border-color: var(--g-blue-ink);
+}
+
+.note-canvas .ProseMirror ul[data-type="taskList"] li > label input[type="checkbox"]:checked::after {
+  content: "";
+  width: 4.5px;
+  height: 8px;
+  border: solid var(--g-on-blue);
+  border-width: 0 1.8px 1.8px 0;
+  transform: rotate(45deg) translate(-0.5px, -0.8px);
+}
+
+.note-canvas .ProseMirror ul[data-type="taskList"] li > div {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.note-canvas .ProseMirror ul[data-type="taskList"] li[data-checked="true"] > div > p {
+  text-decoration: line-through;
+  color: var(--md-on-surface-muted);
+}
+
+.note-canvas .ProseMirror blockquote {
+  border-left: 3px solid var(--g-blue-outline);
+  background: var(--md-surface-low);
+  border-radius: 0 10px 10px 0;
+  padding: 0.48rem 0.82rem;
+  margin: 0.65rem 0 0.8rem;
+  color: var(--md-on-surface-variant);
+}
+
+.note-canvas .ProseMirror blockquote p:last-child {
+  margin-bottom: 0;
+}
+
+.note-canvas .ProseMirror code {
+  font-family: var(--font-mono);
+  font-size: 0.83em;
+  background: var(--md-surface-container);
+  color: var(--md-on-surface);
+  padding: 0.12rem 0.36rem;
+  border-radius: 6px;
+}
+
+.note-canvas .ProseMirror pre {
+  font-family: var(--font-mono);
+  font-size: 0.81rem;
+  line-height: 1.54;
+  background: var(--md-surface-low);
+  border: 1px solid var(--md-outline-variant);
+  border-radius: 12px;
+  padding: 0.72rem 0.88rem;
+  margin: 0.62rem 0 0.82rem;
+  overflow-x: auto;
+}
+
+.note-canvas .ProseMirror pre code {
+  background: transparent;
+  padding: 0;
+  font-size: inherit;
+}
+
+.note-canvas .ProseMirror hr {
+  border: none;
+  border-top: 1px solid var(--md-outline-variant);
+  margin: 1.1rem 0;
+}
+
+.note-canvas .ProseMirror a {
+  color: var(--g-blue-ink);
+  text-decoration: underline;
+  text-underline-offset: 2.5px;
+  text-decoration-color: var(--g-blue-outline);
+}
