@@ -3,7 +3,7 @@
   "@type": "SoftwareSourceCode",
   "name": "Engram",
   "description": "Minimalist local-first working-memory scratchpad and quiet margin-whispers companion built with Tauri v2 (Rust + WebView2), TipTap Live Markdown, SQLite WAL + FTS5, and a native Rust MCP stdio server with strict privacy gating.",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "datePublished": "2026-12-09",
   "license": "https://spdx.org/licenses/MIT",
   "codeRepository": "https://github.com/inSeas0n/Engram",
