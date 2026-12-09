@@ -9,3 +9,6 @@ members = [
 [workspace.package]
 version = "1.0.0"
 edition = "2021"
+license = "MIT"
+authors = ["Jordan D. Endres <jdendres93@gmail.com>"]
+repository = "https://github.com/inSeas0n/Engram"

@@ -22,10 +22,9 @@ Local-first working-memory scratchpad and quiet margin whispers companion for An
 
 ## Source & Build
 
-Source lives in `C:\Antigravity\Engram`. Rebuild desktop app and plugin bundle with:
+Source lives at [https://github.com/inSeas0n/Engram](https://github.com/inSeas0n/Engram). From the repository root, rebuild the desktop app and plugin bundle with:
 
 ```powershell
-cd C:\Antigravity\Engram
 npm run build
 cargo build --release -p engram-app --features custom-protocol
 pwsh -NoLogo -NoProfile -NonInteractive -File .\scripts\install-plugin.ps1

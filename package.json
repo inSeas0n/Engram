@@ -2,6 +2,8 @@
   "name": "engram",
   "private": true,
   "version": "1.0.0",
+  "license": "MIT",
+  "author": "Jordan D. Endres <jdendres93@gmail.com>",
   "type": "module",
   "scripts": {
     "dev": "vite",
