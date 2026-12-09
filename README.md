@@ -1,5 +1,7 @@
 # Engram (`v1.0.0`)
 
+[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25025932.svg)](https://doi.org/10.5281/zenodo.25025932) · **Version `v1.0.1` DOI:** [`10.5281/zenodo.25025933`](https://doi.org/10.5281/zenodo.25025933) *(Concept: [`10.5281/zenodo.25025932`](https://doi.org/10.5281/zenodo.25025932))*
+
 A minimalist, local-first working-memory scratchpad & quiet margin whispers companion — built with **Tauri v2 (Rust + WebView2)**, **TipTap Live Markdown**, **SQLite WAL + FTS5**, and a native Rust **MCP stdio server**.
 
 ## Key Features

@@ -1,47 +1,47 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" width="128" height="128" role="img" aria-labelledby="engram-title engram-desc">
   <title id="engram-title">Engram</title>
-  <desc id="engram-desc">Engram working-memory logo featuring a sharply tapered calligraphy stylus poised to inscribe a bold, luminous sinuous memory wave.</desc>
+  <desc id="engram-desc">Engram working-memory emblem featuring a sculpted calligraphic feather-quill poised cleanly above a bold luminous sinuous memory trace.</desc>
   <defs>
     <clipPath id="engram-clip">
-      <path d="M 156.0 24.0 C 164.0 30.0 154.0 52.0 128.0 76.0 C 102.0 100.0 68.0 112.0 46.0 114.0 C 42.0 114.5 41.5 110.0 45.0 104.5 C 58.0 84.0 82.0 62.0 110.0 40.0 C 128.0 25.5 147.0 18.0 156.0 24.0 Z"/>
-      <path d="M 27.0 151.0 C 23.0 138.0 40.0 123.5 67.0 125.5 C 89.5 127.5 103.5 141.5 125.0 137.5 C 141.0 134.5 152.5 123.5 162.5 128.0 C 170.5 131.5 170.0 148.5 156.5 159.5 C 138.0 173.5 109.5 172.0 85.5 160.5 C 65.5 151.0 50.0 153.5 37.5 160.5 C 31.5 163.5 29.0 157.5 27.0 151.0 Z"/>
+      <path d="M 138.0 23.0 C 149.0 29.0 144.0 57.0 121.0 81.0 C 100.0 102.5 77.0 109.5 60.0 105.5 C 51.5 103.5 52.5 93.0 61.5 80.5 C 77.0 59.0 98.0 39.5 119.0 26.5 C 127.5 21.0 133.5 20.5 138.0 23.0 Z"/>
+      <path d="M 25.4 147.7 C 27.6 146.5 34.4 142.3 38.7 140.7 C 43.0 139.1 47.2 138.6 51.1 138.3 C 55.0 138.1 58.7 138.5 62.1 139.1 C 65.4 139.7 68.5 140.8 71.4 141.9 C 74.4 143.0 76.8 144.2 79.8 145.9 C 82.8 147.7 85.6 150.1 89.6 152.2 C 93.5 154.4 98.6 157.3 103.6 158.8 C 108.6 160.2 114.4 160.9 119.5 160.7 C 124.7 160.5 129.9 159.3 134.5 157.6 C 139.1 155.8 143.4 153.1 147.3 150.2 C 151.1 147.2 154.5 143.5 157.5 139.8 C 160.6 136.0 164.2 129.6 165.6 127.5 C 168.7 124.3 165.5 121.2 162.4 124.5 C 160.4 125.7 154.4 129.9 150.5 131.5 C 146.7 133.1 142.7 133.7 139.2 134.0 C 135.7 134.4 132.4 133.9 129.6 133.4 C 126.7 132.8 124.3 131.8 122.0 130.8 C 119.6 129.8 118.0 128.8 115.4 127.3 C 112.9 125.8 110.3 123.8 106.7 121.7 C 103.1 119.7 98.7 116.6 93.7 114.9 C 88.8 113.3 82.5 111.9 76.9 111.7 C 71.3 111.6 65.5 112.4 60.2 113.9 C 55.0 115.4 49.8 117.8 45.2 120.8 C 40.6 123.7 36.5 127.4 32.7 131.3 C 29.0 135.3 24.3 142.1 22.6 144.3 C 19.2 147.0 22.0 150.5 25.4 147.7 Z"/>
     </clipPath>
-    <linearGradient id="engram-blue" x1="96" y1="104" x2="164" y2="152" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#297CFF"/>
-      <stop offset="55%" stop-color="#3187FC"/>
-      <stop offset="100%" stop-color="#3E92FF"/>
+    <linearGradient id="engram-blue" x1="92" y1="102" x2="166" y2="154" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#267BFF"/>
+      <stop offset="52%" stop-color="#3087FD"/>
+      <stop offset="100%" stop-color="#3C91FF"/>
     </linearGradient>
-    <radialGradient id="engram-green" cx="58.0" cy="96.0" r="52.0" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#14B86B" stop-opacity="1"/>
-      <stop offset="44%" stop-color="#18B678" stop-opacity="0.96"/>
-      <stop offset="72%" stop-color="#1BAEA8" stop-opacity="0.64"/>
-      <stop offset="88%" stop-color="#1E9CEB" stop-opacity="0.24"/>
-      <stop offset="100%" stop-color="#297CFF" stop-opacity="0"/>
+    <radialGradient id="engram-green" cx="44.0" cy="130.0" r="52.0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14BA6D" stop-opacity="1"/>
+      <stop offset="42%" stop-color="#19B87A" stop-opacity="0.96"/>
+      <stop offset="70%" stop-color="#1DAFA9" stop-opacity="0.64"/>
+      <stop offset="88%" stop-color="#209CEB" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#267BFF" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="engram-red" cx="144.0" cy="28.0" r="56.0" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#F33E3F" stop-opacity="1"/>
-      <stop offset="40%" stop-color="#F24344" stop-opacity="0.98"/>
-      <stop offset="66%" stop-color="#EB4A5C" stop-opacity="0.72"/>
-      <stop offset="85%" stop-color="#7676F6" stop-opacity="0.30"/>
-      <stop offset="100%" stop-color="#3187FC" stop-opacity="0"/>
+    <radialGradient id="engram-red" cx="132.0" cy="30.0" r="56.0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F34041" stop-opacity="1"/>
+      <stop offset="38%" stop-color="#F14649" stop-opacity="0.98"/>
+      <stop offset="65%" stop-color="#E94E62" stop-opacity="0.72"/>
+      <stop offset="85%" stop-color="#7D78F2" stop-opacity="0.30"/>
+      <stop offset="100%" stop-color="#3087FD" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="engram-gold" cx="104.0" cy="40.0" r="30.0" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#E88A04" stop-opacity="1"/>
-      <stop offset="42%" stop-color="#EB7410" stop-opacity="0.94"/>
-      <stop offset="70%" stop-color="#F77A16" stop-opacity="0.50"/>
-      <stop offset="88%" stop-color="#F47420" stop-opacity="0.12"/>
-      <stop offset="100%" stop-color="#F47420" stop-opacity="0"/>
+    <radialGradient id="engram-gold" cx="96.0" cy="46.0" r="22.0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F29806" stop-opacity="1"/>
+      <stop offset="40%" stop-color="#F27E10" stop-opacity="0.94"/>
+      <stop offset="70%" stop-color="#F67618" stop-opacity="0.48"/>
+      <stop offset="88%" stop-color="#F47220" stop-opacity="0.12"/>
+      <stop offset="100%" stop-color="#F47220" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="engram-lime" cx="76.0" cy="68.0" r="30.0" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#68CE2A" stop-opacity="0.94"/>
-      <stop offset="50%" stop-color="#3AC04E" stop-opacity="0.60"/>
-      <stop offset="82%" stop-color="#1CB872" stop-opacity="0.14"/>
-      <stop offset="100%" stop-color="#1CB872" stop-opacity="0"/>
+    <radialGradient id="engram-lime" cx="64.0" cy="82.0" r="24.0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#66CE2A" stop-opacity="0.94"/>
+      <stop offset="48%" stop-color="#36BE4E" stop-opacity="0.58"/>
+      <stop offset="82%" stop-color="#1AB772" stop-opacity="0.14"/>
+      <stop offset="100%" stop-color="#1AB772" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="engram-boost" cx="124.0" cy="146.0" r="98.0" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#297CFF" stop-opacity="0.96"/>
-      <stop offset="56%" stop-color="#3187FC" stop-opacity="0.48"/>
-      <stop offset="100%" stop-color="#3187FC" stop-opacity="0"/>
+    <radialGradient id="engram-boost" cx="124.0" cy="140.0" r="106.0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#287DFF" stop-opacity="0.96"/>
+      <stop offset="56%" stop-color="#3188FD" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#3188FD" stop-opacity="0"/>
     </radialGradient>
   </defs>
   <g clip-path="url(#engram-clip)">

@@ -30,5 +30,6 @@
     "sqlite-fts5",
     "local-first",
     "working-memory"
-  ]
+  ],
+  "identifier": "https://doi.org/10.5281/zenodo.25025932"
 }
