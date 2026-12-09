@@ -1,8 +1,34 @@
-# Engram (`v1.0.0`)
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/hero-light.svg">
+    <img alt="Engram (v1.0.1): Local-first working-memory Markdown rail and privacy-gated MCP companion" src="assets/hero-light.svg" width="100%">
+  </picture>
+</p>
 
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25025932.svg)](https://doi.org/10.5281/zenodo.25025932) · **Version `v1.0.1` DOI:** [`10.5281/zenodo.25025933`](https://doi.org/10.5281/zenodo.25025933) *(Concept: [`10.5281/zenodo.25025932`](https://doi.org/10.5281/zenodo.25025932))*
+<p align="center">
+  <a href="https://github.com/inSeas0n/Engram/releases/tag/v1.0.1"><img src="https://img.shields.io/github/v/release/inSeas0n/Engram?style=flat-square&color=3085ff&label=Release" alt="Release v1.0.1"></a>
+  <a href="https://doi.org/10.5281/zenodo.25025933"><img src="https://img.shields.io/badge/v1.0.1_DOI-10.5281%2Fzenodo.25025933-3085ff?style=flat-square" alt="v1.0.1 DOI"></a>
+  <a href="https://doi.org/10.5281/zenodo.25025932"><img src="https://img.shields.io/badge/Concept_DOI-10.5281%2Fzenodo.25025932-5c6370?style=flat-square" alt="Concept DOI"></a>
+  <a href="https://github.com/inSeas0n/Engram/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/inSeas0n/Engram/ci.yml?branch=main&style=flat-square&label=CI" alt="Engram CI"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-01ad57?style=flat-square" alt="License: MIT"></a>
+  <a href="https://orcid.org/0009-0007-1081-324X"><img src="https://img.shields.io/badge/ORCID-0009--0007--1081--324X-a6ce39?style=flat-square&logo=orcid&logoColor=white" alt="ORCID"></a>
+  <a href="https://jordanendres.com/systems#tools"><img src="https://img.shields.io/badge/Tools_Showcase-jordanendres.com-7472fe?style=flat-square" alt="Tools Showcase"></a>
+</p>
+
+# Engram (`v1.0.1`)
+
+**Version `v1.0.1` DOI:** [`10.5281/zenodo.25025933`](https://doi.org/10.5281/zenodo.25025933) *(Concept: [`10.5281/zenodo.25025932`](https://doi.org/10.5281/zenodo.25025932))* · **Showcase:** [jordanendres.com/systems#tools](https://jordanendres.com/systems#tools)
 
 A minimalist, local-first working-memory scratchpad & quiet margin whispers companion — built with **Tauri v2 (Rust + WebView2)**, **TipTap Live Markdown**, **SQLite WAL + FTS5**, and a native Rust **MCP stdio server**.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/privacy-arch-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/privacy-arch-light.svg">
+    <img alt="Engram Local-First Vault, Wall-5 Fail-Closed Privacy Gate, Rust MCP Stdio Server, and Quiet Margin Whispers Architecture" src="assets/privacy-arch-light.svg" width="100%">
+  </picture>
+</p>
 
 ## Key Features
 

@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 340" width="1200" height="340" role="img" aria-labelledby="eng-arch-light-t eng-arch-light-d">
+  <title id="eng-arch-light-t">Engram Privacy-Gated MCP Architecture</title>
+  <desc id="eng-arch-light-d">Four-stage architecture showing Local Markdown Vault and SQLite FTS5, Wall-5 fail-closed Private vs Live gate, Rust MCP stdio server, and non-destructive Margin Whispers.</desc>
+  <defs>
+    <linearGradient id="eng-arch-light-crown" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3085FF"/>
+      <stop offset="20%" stop-color="#81A2FD"/>
+      <stop offset="44%" stop-color="#FE53A0"/>
+      <stop offset="58%" stop-color="#FC413F"/>
+      <stop offset="76%" stop-color="#FDC701"/>
+      <stop offset="90%" stop-color="#01AD57"/>
+      <stop offset="100%" stop-color="#3CC5E9"/>
+    </linearGradient>
+    <clipPath id="eng-arch-light-card-clip">
+      <rect x="8" y="8" width="1184" height="324" rx="18"/>
+    </clipPath>
+    <radialGradient id="eng-arch-light-glow" cx="50%" cy="0%" r="72%">
+      <stop offset="0%" stop-color="#3085FF" stop-opacity="0.11"/>
+      <stop offset="65%" stop-color="#3085FF" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#3085FF" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="8" width="1184" height="324" rx="18" fill="#FFFFFF" stroke="#E3E7EE" stroke-width="1.2"/>
+  <g clip-path="url(#eng-arch-light-card-clip)">
+    <rect x="8" y="8" width="1184" height="324" fill="url(#eng-arch-light-glow)"/>
+    <rect x="8" y="8" width="1184" height="4" fill="url(#eng-arch-light-crown)"/>
+  </g>
+  <g transform="translate(38.0,36.0)">
+    <path d="M 0 -6.2 A 6.2 6.2 0 0 1 6.2 0" fill="none" stroke="#4285F4" stroke-width="2.6"/>
+    <path d="M 6.2 0 A 6.2 6.2 0 0 1 0 6.2" fill="none" stroke="#EA4335" stroke-width="2.6"/>
+    <path d="M 0 6.2 A 6.2 6.2 0 0 1 -6.2 0" fill="none" stroke="#FBBC04" stroke-width="2.6"/>
+    <path d="M -6.2 0 A 6.2 6.2 0 0 1 0 -6.2" fill="none" stroke="#34A853" stroke-width="2.6"/>
+    <circle cx="0" cy="0" r="2.9" fill="#FFFFFF"/>
+  </g>
+  <text x="53" y="40.5" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="700" letter-spacing="0.9" fill="#1557C9">LOCAL-FIRST WORKING-MEMORY &amp; WALL-5 FAIL-CLOSED MCP ARCHITECTURE</text>
+  <text x="1172" y="40.5" text-anchor="end" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.8" fill="#5C6370">engram-core · engram-mcp · Tauri v2 · SQLite FTS5</text>
+  <g transform="translate(28.0,74.0)">
+    <rect x="0" y="0" width="252.0" height="234.0" rx="14" fill="#F3F5F8" stroke="#B8D4FF" stroke-width="1.3"/>
+    <rect x="14" y="14" width="84" height="20" rx="10" fill="#EDF4FF" stroke="#B8D4FF" stroke-width="0.9"/>
+    <text x="56" y="27.5" text-anchor="middle" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#1557C9">1 · VAULT</text>
+    <text x="14" y="52" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#181A1D">Local Markdown + FTS5</text>
+    <text x="14" y="70" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1557C9">~/.antigravity/notes/*.md</text>
+    <text x="14" y="94" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#3B4048">TipTap Live Markdown + YAML</text>
+    <text x="14" y="118" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1557C9">SQLite WAL + FTS5 Index</text>
+    <text x="14" y="142" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#3B4048">Instant Ctrl+K local search</text>
+    <text x="14" y="166" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#1557C9">Zero cloud · Zero in-app LLM</text>
+    <text x="14" y="190" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#3B4048">Tauri v2 (Rust + WebView2)</text>
+  </g>
+  <g transform="translate(316,74)">
+    <rect x="0" y="0" width="274" height="234" rx="14" fill="#F3F5F8" stroke="#CFD6E1" stroke-width="1.4"/>
+    <rect x="14" y="14" width="136" height="20" rx="10" fill="#FFF0F3" stroke="#FFBCCB" stroke-width="0.9"/>
+    <text x="82" y="27.5" text-anchor="middle" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#C21F36">2 · WALL-5 GATE</text>
+    <text x="14" y="52" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#181A1D">Fail-Closed Privacy Matrix</text>
+    <rect x="14" y="66" width="246" height="70" rx="10" fill="#FFF0F3" stroke="#FFBCCB" stroke-width="1.1"/>
+    <text x="26" y="86" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#C21F36">Private Notes (Default)</text>
+    <text x="26" y="104" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#3B4048">BLOCKED on all MCP endpoints</text>
+    <text x="26" y="122" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#5C6370">list · search · read · ribbon = ∅</text>
+    <rect x="14" y="148" width="246" height="72" rx="10" fill="#E8F8F2" stroke="#9CE3C8" stroke-width="1.1"/>
+    <circle cx="28" cy="164" r="4.2" fill="#01AD57"/>
+    <text x="38" y="168.5" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="12.5" font-weight="700" fill="#0A7740">Live Notes (Ctrl+Shift+L)</text>
+    <text x="26" y="187" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.2" fill="#3B4048">Explicit opt-in + live_until TTL</text>
+    <text x="26" y="205" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#0A7740">Exposed cleanly to MCP stdio →</text>
+  </g>
+  <g transform="translate(626.0,74.0)">
+    <rect x="0" y="0" width="256.0" height="234.0" rx="14" fill="#F3F5F8" stroke="#C7C6FF" stroke-width="1.3"/>
+    <rect x="14" y="14" width="84" height="20" rx="10" fill="#F0F0FF" stroke="#C7C6FF" stroke-width="0.9"/>
+    <text x="56" y="27.5" text-anchor="middle" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#4D48D6">3 · MCP</text>
+    <text x="14" y="52" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#181A1D">Rust MCP Stdio Server</text>
+    <text x="14" y="70" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4D48D6">engram_list_live / search</text>
+    <text x="14" y="94" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#3B4048">Read-only Live FTS5 queries</text>
+    <text x="14" y="118" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4D48D6">engram_read / ribbon / active</text>
+    <text x="14" y="142" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#3B4048">Scoped context resources</text>
+    <text x="14" y="166" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#4D48D6">engram_propose_block</text>
+    <text x="14" y="190" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#3B4048">Structured non-destructive queue</text>
+  </g>
+  <g transform="translate(918.0,74.0)">
+    <rect x="0" y="0" width="254.0" height="234.0" rx="14" fill="#F3F5F8" stroke="#9CE3C8" stroke-width="1.3"/>
+    <rect x="14" y="14" width="84" height="20" rx="10" fill="#E8F8F2" stroke="#9CE3C8" stroke-width="0.9"/>
+    <text x="56" y="27.5" text-anchor="middle" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="9.8" font-weight="700" fill="#0A7740">4 · WHISPERS</text>
+    <text x="14" y="52" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14" font-weight="700" fill="#181A1D">Quiet Margin Proposals</text>
+    <text x="14" y="70" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#0A7740">insight · task · link</text>
+    <text x="14" y="94" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#3B4048">cleanup · title whispers</text>
+    <text x="14" y="118" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#0A7740">Human Accept / Dismiss</text>
+    <text x="14" y="142" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#3B4048">Never overwrites user prose</text>
+    <text x="14" y="166" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#0A7740">Alt+Shift+N · Zen Fade</text>
+    <text x="14" y="190" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="11.2" fill="#3B4048">368 × 640 Slim Desktop Rail</text>
+  </g>
+  <line x1="284" y1="191" x2="310" y2="191" stroke="#3085FF" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M 304 186 L 311 191 L 304 196" fill="none" stroke="#3085FF" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="594" y1="258" x2="620" y2="258" stroke="#01AD57" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M 614 253 L 621 258 L 614 263" fill="none" stroke="#01AD57" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+  <line x1="598" y1="168" x2="612" y2="182" stroke="#FC413F" stroke-width="2.4" stroke-linecap="round"/>
+  <line x1="612" y1="168" x2="598" y2="182" stroke="#FC413F" stroke-width="2.4" stroke-linecap="round"/>
+  <line x1="886" y1="191" x2="912" y2="191" stroke="#7472FE" stroke-width="2.2" stroke-linecap="round"/>
+  <path d="M 906 186 L 913 191 L 906 196" fill="none" stroke="#7472FE" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

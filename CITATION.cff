@@ -14,7 +14,7 @@ identifiers:
     description: "Zenodo concept DOI representing all versions (latest release)"
 license: MIT
 repository-code: "https://github.com/inSeas0n/Engram"
-url: "https://jordanendres.com"
+url: "https://jordanendres.com/systems#tools"
 authors:
   - family-names: "Endres"
     given-names: "Jordan D."

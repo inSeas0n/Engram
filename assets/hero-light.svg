@@ -1,0 +1,113 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 240" width="1200" height="240" role="img" aria-labelledby="eng-hero-light-t eng-hero-light-d">
+  <title id="eng-hero-light-t">Engram</title>
+  <desc id="eng-hero-light-d">Local-First Working-Memory Markdown Rail &amp; Privacy-Gated Quiet Margin Whispers Companion</desc>
+  <defs>
+    <linearGradient id="eng-hero-light-crown" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#3085FF"/>
+      <stop offset="20%" stop-color="#81A2FD"/>
+      <stop offset="44%" stop-color="#FE53A0"/>
+      <stop offset="58%" stop-color="#FC413F"/>
+      <stop offset="76%" stop-color="#FDC701"/>
+      <stop offset="90%" stop-color="#01AD57"/>
+      <stop offset="100%" stop-color="#3CC5E9"/>
+    </linearGradient>
+    <clipPath id="eng-hero-light-card-clip">
+      <rect x="8" y="8" width="1184" height="224" rx="18"/>
+    </clipPath>
+    <radialGradient id="eng-hero-light-glow" cx="50%" cy="0%" r="72%">
+      <stop offset="0%" stop-color="#3085FF" stop-opacity="0.11"/>
+      <stop offset="65%" stop-color="#3085FF" stop-opacity="0.02"/>
+      <stop offset="100%" stop-color="#3085FF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="eng-hero-light-emb-sq" cx="35%" cy="28%" r="75%">
+      <stop offset="0%" stop-color="#19243A"/>
+      <stop offset="60%" stop-color="#0D1320"/>
+      <stop offset="100%" stop-color="#070B12"/>
+    </radialGradient>
+    <clipPath id="eng-hero-light-emb-engram-clip">
+      <path d="M 147.5 24.5 C 155.5 30.5 143.0 63.0 112.5 79.0 C 90.5 90.5 66.0 95.5 48.0 94.0 C 41.0 93.4 42.0 85.0 50.0 75.5 C 65.5 57.5 89.0 38.5 121.0 25.5 C 132.5 21.0 142.0 20.5 147.5 24.5 Z"/>
+      <path d="M 23.5 149.5 C 17.0 140.5 34.0 118.5 64.5 118.0 C 91.5 117.5 106.5 135.0 128.5 136.0 C 143.5 136.5 154.0 124.5 162.0 122.0 C 170.5 119.5 172.5 135.0 161.0 147.5 C 145.5 163.5 123.0 170.0 98.5 165.0 C 77.5 160.5 66.0 144.5 47.0 147.5 C 35.5 149.5 28.5 156.5 23.5 149.5 Z"/>
+    </clipPath>
+    <linearGradient id="eng-hero-light-emb-eblue" x1="92" y1="106" x2="166" y2="156" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#297CFF"/>
+      <stop offset="55%" stop-color="#3187FC"/>
+      <stop offset="100%" stop-color="#3E92FF"/>
+    </linearGradient>
+    <radialGradient id="eng-hero-light-emb-egreen" cx="38" cy="136" r="52" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14B86B"/>
+      <stop offset="55%" stop-color="#18B678" stop-opacity="0.90"/>
+      <stop offset="100%" stop-color="#297CFF" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="eng-hero-light-emb-ered" cx="132" cy="28" r="56" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F33E3F"/>
+      <stop offset="52%" stop-color="#EB4A5C" stop-opacity="0.85"/>
+      <stop offset="100%" stop-color="#3187FC" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="eng-hero-light-emb-egold" cx="96" cy="42" r="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E88A04"/>
+      <stop offset="55%" stop-color="#F77A16" stop-opacity="0.7"/>
+      <stop offset="100%" stop-color="#F47420" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="eng-hero-light-emb-elime" cx="54" cy="74" r="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#68CE2A" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#1CB872" stop-opacity="0"/>
+    </radialGradient>
+  </defs>
+  <rect x="8" y="8" width="1184" height="224" rx="18" fill="#FFFFFF" stroke="#E3E7EE" stroke-width="1.2"/>
+  <g clip-path="url(#eng-hero-light-card-clip)">
+    <rect x="8" y="8" width="1184" height="224" fill="url(#eng-hero-light-glow)"/>
+    <rect x="8" y="8" width="1184" height="4" fill="url(#eng-hero-light-crown)"/>
+  </g>
+  <g>
+    <rect x="36.0" y="54.0" width="136.0" height="136.0" rx="32.6" fill="url(#eng-hero-light-emb-sq)" stroke="#2E4E80" stroke-width="2.2"/>
+    <g transform="translate(51.0,69.0) scale(0.55250)" clip-path="url(#eng-hero-light-emb-engram-clip)">
+      <rect width="192" height="192" fill="url(#eng-hero-light-emb-eblue)"/>
+      <rect width="192" height="192" fill="url(#eng-hero-light-emb-egreen)"/>
+      <rect width="192" height="192" fill="url(#eng-hero-light-emb-ered)"/>
+      <rect width="192" height="192" fill="url(#eng-hero-light-emb-egold)"/>
+      <rect width="192" height="192" fill="url(#eng-hero-light-emb-elime)"/>
+    </g>
+  </g>
+  <g transform="translate(214.0,42.0)">
+    <path d="M 0 -6.5 A 6.5 6.5 0 0 1 6.5 0" fill="none" stroke="#4285F4" stroke-width="2.7"/>
+    <path d="M 6.5 0 A 6.5 6.5 0 0 1 0 6.5" fill="none" stroke="#EA4335" stroke-width="2.7"/>
+    <path d="M 0 6.5 A 6.5 6.5 0 0 1 -6.5 0" fill="none" stroke="#FBBC04" stroke-width="2.7"/>
+    <path d="M -6.5 0 A 6.5 6.5 0 0 1 0 -6.5" fill="none" stroke="#34A853" stroke-width="2.7"/>
+    <circle cx="0" cy="0" r="3.0" fill="#FFFFFF"/>
+  </g>
+  <text x="230" y="46.5" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="700" letter-spacing="0.95" fill="#1557C9">TAURI V2 · RUST + WEBVIEW2 · SQLITE FTS5 · MCP STDIO · v1.0.1</text>
+  <text x="204" y="88" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="30" font-weight="800" letter-spacing="-0.5" fill="#181A1D">Engram</text>
+  <text x="204" y="116" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14" fill="#3B4048">Local-First Working-Memory Markdown Rail &amp; Privacy-Gated Quiet Margin Whispers Companion</text>
+  <g transform="translate(204.0,152.0)">
+    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="#F3F5F8" stroke="#E3E7EE" stroke-width="1"/>
+    <rect x="0" y="0" width="4" height="56.0" rx="2" fill="#3085FF" opacity="0.9"/>
+    <circle cx="17" cy="19" r="4" fill="#3085FF"/>
+    <text x="28" y="23.5" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#181A1D">368 × 640 Rail</text>
+    <text x="14" y="42" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" fill="#1557C9">Alt+Shift+N · Zen fade · Aa</text>
+    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="none" stroke="#B8D4FF" stroke-width="0.6" opacity="0.55"/>
+  </g>
+  <g transform="translate(450.0,152.0)">
+    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="#F3F5F8" stroke="#E3E7EE" stroke-width="1"/>
+    <rect x="0" y="0" width="4" height="56.0" rx="2" fill="#7472FE" opacity="0.9"/>
+    <circle cx="17" cy="19" r="4" fill="#7472FE"/>
+    <text x="28" y="23.5" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#181A1D">SQLite WAL + FTS5</text>
+    <text x="14" y="42" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" fill="#4D48D6">Instant Ctrl+K · Pure .md</text>
+    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="none" stroke="#C7C6FF" stroke-width="0.6" opacity="0.55"/>
+  </g>
+  <g transform="translate(696.0,152.0)">
+    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="#F3F5F8" stroke="#E3E7EE" stroke-width="1"/>
+    <rect x="0" y="0" width="4" height="56.0" rx="2" fill="#FC413F" opacity="0.9"/>
+    <circle cx="17" cy="19" r="4" fill="#FC413F"/>
+    <text x="28" y="23.5" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#181A1D">Wall-5 Fail-Closed</text>
+    <text x="14" y="42" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" fill="#C21F36">Private hidden · Opt-in ● Live</text>
+    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="none" stroke="#FFBCCB" stroke-width="0.6" opacity="0.55"/>
+  </g>
+  <g transform="translate(942.0,152.0)">
+    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="#F3F5F8" stroke="#E3E7EE" stroke-width="1"/>
+    <rect x="0" y="0" width="4" height="56.0" rx="2" fill="#01AD57" opacity="0.9"/>
+    <circle cx="17" cy="19" r="4" fill="#01AD57"/>
+    <text x="28" y="23.5" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#181A1D">Non-Destructive</text>
+    <text x="14" y="42" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" fill="#0A7740">Margin Whispers · Accept/Dismiss</text>
+    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="none" stroke="#9CE3C8" stroke-width="0.6" opacity="0.55"/>
+  </g>
+</svg>
