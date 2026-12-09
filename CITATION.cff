@@ -20,6 +20,7 @@ authors:
     given-names: "Jordan D."
     email: "jdendres93@gmail.com"
     website: "https://jordanendres.com"
+    orcid: "https://orcid.org/0009-0007-1081-324X"
 keywords:
   - tauri
   - rust
