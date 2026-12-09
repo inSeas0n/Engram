@@ -1,0 +1,34 @@
+{
+  "title": "Engram: Local-First Working-Memory Scratchpad & Privacy-Gated MCP Companion",
+  "description": "Minimalist local-first working-memory scratchpad and quiet margin-whispers companion built with Tauri v2 (Rust + WebView2), TipTap Live Markdown, SQLite WAL + FTS5 full-text search, and a native Rust MCP stdio server with strict opt-in Live privacy gating and non-destructive margin proposals.",
+  "upload_type": "software",
+  "access_right": "open",
+  "license": "MIT",
+  "creators": [
+    {
+      "name": "Endres, Jordan D."
+    }
+  ],
+  "keywords": [
+    "Tauri",
+    "Rust",
+    "Model Context Protocol",
+    "MCP",
+    "Markdown",
+    "SQLite FTS5",
+    "local-first",
+    "working memory"
+  ],
+  "related_identifiers": [
+    {
+      "identifier": "https://github.com/inSeas0n/Engram",
+      "relation": "isSupplementTo",
+      "scheme": "url"
+    },
+    {
+      "identifier": "https://jordanendres.com",
+      "relation": "isDocumentedBy",
+      "scheme": "url"
+    }
+  ]
+}

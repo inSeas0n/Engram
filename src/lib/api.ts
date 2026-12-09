@@ -193,6 +193,11 @@ export const api = {
   },
 
   async setEphemeralLive(id: string, minutes = EPHEMERAL_LIVE_MINUTES): Promise<Note> {
+    if (!Number.isSafeInteger(minutes) || minutes < 0) {
+      throw new RangeError(
+        `setEphemeralLive: minutes must be a non-negative safe integer, got ${minutes}`,
+      );
+    }
     if (!isTauriRuntime()) {
       return api.updateNote(id, {
         live: false,

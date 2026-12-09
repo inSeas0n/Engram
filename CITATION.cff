@@ -1,0 +1,22 @@
+cff-version: 1.2.0
+message: "If you use Engram in your workflow or research, please cite it as below."
+title: "Engram: Local-First Working-Memory Scratchpad & Privacy-Gated MCP Companion"
+type: software
+version: "1.0.0"
+date-released: "2026-12-09"
+license: MIT
+repository-code: "https://github.com/inSeas0n/Engram"
+url: "https://jordanendres.com"
+authors:
+  - family-names: "Endres"
+    given-names: "Jordan D."
+    email: "jdendres93@gmail.com"
+    website: "https://jordanendres.com"
+keywords:
+  - tauri
+  - rust
+  - mcp
+  - markdown
+  - sqlite-fts5
+  - local-first
+  - working-memory
