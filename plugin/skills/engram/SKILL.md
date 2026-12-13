@@ -38,6 +38,8 @@ Engram stores plain Markdown scratchpad notes in `~/.antigravity/notes/` (config
 | `engram_list_proposals(note_id, status?, offset?, limit?)` | Check proposal status (`pending`, `accepted`, `dismissed`) for a Live note. |
 | `engram_open_pane(note_id?, workspace?, query?)` | Open the read-only **Engram Live** MCP App (Whispers Inbox, Breakthrough Queue, Live Notes). |
 | `engram://ribbon` / `engram://active` / `engram://note/<id>` | MCP Markdown resources exposing compact L0 Live headers and full Live notes (`<= 8,800 B` with `?offset=<byte>`). |
+| `engram-mcp.exe --cli propose [--workspace <ws>] --kind <k> --author <a> --content "<text>"` | Headless Wall-5 whisper CLI: uses `--content` (never `--body`; embed `[ref:<tag>]` inline), returns uniform `"note_not_found_or_not_live"` on missing/private notes. |
+| `engram-mcp.exe --cli status --ref-tags <csv>` | Strictly read-only Wall-5 status lookup distinguishing `pending`, `accepted`, `dismissed`, `expired`, and `evicted` whispers. |
 
 ## Verification
 
