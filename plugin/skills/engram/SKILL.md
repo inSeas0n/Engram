@@ -17,9 +17,15 @@ Engram stores plain Markdown scratchpad notes in `~/.antigravity/notes/` (config
 
 ## Privacy & Non-Destructive Invariants
 
-- **Hard Live-Only Boundary (Wall 5)**: Every MCP tool and resource enforces `live: true` OR an unexpired `live_until` RFC3339 UTC timestamp (set via Shift-click or the `15m` button on the Engram header pill). Private `Local` notes, expired `live_until` notes, and missing/malformed frontmatter files fail closed and cannot be read, searched, or proposed to over MCP — there are no `live_only` or `allow_private` bypass flags.
-- **Keep User Prose Sacred**: Never silently overwrite user text. Every agent contribution goes through `engram_propose_block` (1–4 concise sentences or one checklist item, capped at 4,096 B, deduplicated while pending, with a short `source` label such as `Antigravity · auth-refactor`).
-- **Bounded Inline Payloads**: All 5 MCP tools and both resources enforce an `8,800 B` UTF-8 inline cap with clean truncation metadata (`truncated`, `nextOffset`, or `?offset=<byte>` URI cursors).
+- **Hard Live-Only Boundary (Wall 5)**: Every MCP tool and resource enforces `live: true` OR an unexpired `live_until` RFC3339 UTC timestamp (set via Shift-click or the `15m` button on the Engram header pill). Private `Local` notes, expired `live_until` notes, and missing/malformed frontmatter files fail closed with the uniform error `"Note not found or not Live."` (zero existence oracle) and cannot be read, searched, or proposed to over MCP — there are no `live_only` or `allow_private` bypass flags.
+- **Keep User Prose Sacred & Whisper Hygiene**: Never silently overwrite user text. Every agent contribution goes through `engram_propose_block` (1–4 concise sentences or one checklist item, capped at 4,096 B, with a short `source` label such as `Antigravity · auth-refactor`). Whispers are deduplicated on normalized text while pending, suppressed for 7 days after user dismissal (`suppressed: true`), auto-expired after 14 days pending, and capped at 25 pending per note.
+- **Bounded Inline Payloads**: Model-facing MCP tools and Markdown resources enforce an `8,800 B` UTF-8 inline cap (`engram_open_pane` stays `<= 4 KiB`, `engram_app_snapshot` stays `<= 256 KiB` with strict empty-domain CSP) with clean truncation metadata (`truncated`, `nextOffset`, or `?offset=<byte>` URI cursors).
+
+## Breakthrough Queue & Callback Protocol
+
+- **Stage & Priority Tags**: Open `- [ ]` checklist items in `● Live` notes support optional priority (`#p0`/`#p1`/`#p2` or `[P0]`..`[P2]`) and stage tags: `#needle` (strictly read-only falsification), `#implement` (build/optimize), and `#certify` (Lean 4/Z3/Arb/regression verification).
+- **Queueing Discoveries**: Propose new follow-ups via `engram_propose_block(note_id, content="#needle [P1] <target> — kill if <condition>", kind="task", source="...")`; user Accept promotes them to `- [ ]` items.
+- **Read-Only Verdict Linkage (`taskHash`)**: When launched from **Engram Live** (`Needle-Test ↗` / `Run in New Chat ↗`), report outcomes via `engram_propose_block(..., kind="insight", source="Antigravity · Needle:<hash>" | "Antigravity · Run:<hash>")` with content prefixed `[Needle:<hash>]` or `[Run:<hash>]`. The 8-char `taskHash` strips stage/priority tokens before hashing, preserving verdict links when a task is promoted from `#needle` to `#implement`.
 
 ## Tool Reference
 
@@ -30,7 +36,8 @@ Engram stores plain Markdown scratchpad notes in `~/.antigravity/notes/` (config
 | `engram_read(note_id, offset?, max_bytes?)` | Read a Live note's Markdown body, metadata, and pending whispers with UTF-8 byte cursor pagination. |
 | `engram_propose_block(note_id, content, source?, kind?)` | Queue a non-destructive margin suggestion (`kind`: `insight`, `task`, `link`, `cleanup`, `title`) on a Live note. |
 | `engram_list_proposals(note_id, status?, offset?, limit?)` | Check proposal status (`pending`, `accepted`, `dismissed`) for a Live note. |
-| `engram://active` / `engram://note/<id>` | MCP Markdown resources exposing active Live notes (supports `?offset=<byte>` pagination within `8,800 B`). |
+| `engram_open_pane(note_id?, workspace?, query?)` | Open the read-only **Engram Live** MCP App (Whispers Inbox, Breakthrough Queue, Live Notes). |
+| `engram://ribbon` / `engram://active` / `engram://note/<id>` | MCP Markdown resources exposing compact L0 Live headers and full Live notes (`<= 8,800 B` with `?offset=<byte>`). |
 
 ## Verification
 

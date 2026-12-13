@@ -4,9 +4,9 @@ use crate::types::{
     UpdateNotePatch,
 };
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,9 @@ pub const STAMP_FILE_NAME: &str = ".proposals.stamp";
 pub const INDEX_DB_NAME: &str = ".index.db";
 pub const MAX_PROPOSAL_CONTENT_BYTES: usize = 4096;
 pub const MAX_PROPOSAL_SOURCE_BYTES: usize = 160;
+pub const PROPOSAL_DISMISS_COOLDOWN_DAYS: i64 = 7;
+pub const PROPOSAL_PENDING_TTL_DAYS: i64 = 14;
+pub const MAX_PENDING_PROPOSALS_PER_NOTE: usize = 25;
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -58,6 +61,36 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
     hex::encode(hasher.finalize())
+}
+
+/// Normalize proposal text (trim, collapse whitespace runs to single spaces, lowercase)
+/// so trivially reformatted duplicates and dismissed whispers match reliably.
+pub fn normalize_proposal_content(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Strictly read-only, Wall-5-safe receipt for a requested `[ref:<tag>]` across Live notes.
+/// Never contains note titles, bodies, note IDs, or Private-note existence hints.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RefTagReceipt {
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub proposal_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
+}
+
+/// Result of a single-connection, single-sync snapshot of all currently Live notes,
+/// their proposals, optional explicit note lookup, and optional FTS5/LIKE search hits.
+#[derive(Debug, Clone)]
+pub struct LiveVaultSnapshot {
+    pub live_notes: Vec<(Note, String)>,
+    pub proposals_by_note: HashMap<String, Vec<Proposal>>,
+    pub search_hits: Option<Vec<NoteSummary>>,
+    pub explicit_note: Option<Note>,
 }
 
 /// Canonical vault directory (`~/.antigravity/notes`), preserving all existing notes seamlessly.
@@ -111,6 +144,19 @@ impl VaultStore {
         Self::open(default_vault_dir())
     }
 
+    /// Construct a strictly read-only VaultStore handle without creating directories,
+    /// migrating schema, or performing any disk-to-SQLite sync writes.
+    pub fn open_readonly(root: impl AsRef<Path>) -> Self {
+        Self {
+            root: root.as_ref().to_path_buf(),
+        }
+    }
+
+    /// Construct a strictly read-only VaultStore handle for the default vault directory.
+    pub fn open_default_readonly() -> Self {
+        Self::open_readonly(default_vault_dir())
+    }
+
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -145,6 +191,20 @@ impl VaultStore {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         Ok(conn)
+    }
+
+    fn connect_readonly(&self) -> VaultResult<Option<Connection>> {
+        let path = self.db_path();
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open_with_flags(
+            &path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(Duration::from_millis(5000))?;
+        conn.pragma_update(None, "query_only", "ON")?;
+        Ok(Some(conn))
     }
 
     fn init_db(&self) -> VaultResult<()> {
@@ -194,7 +254,9 @@ impl VaultStore {
                 content TEXT NOT NULL,
                 content_sha256 TEXT,
                 status TEXT NOT NULL DEFAULT 'pending',
-                created TEXT NOT NULL
+                created TEXT NOT NULL,
+                dismissed_at TEXT,
+                updated_at TEXT
             );
             ",
         )?;
@@ -217,6 +279,12 @@ impl VaultStore {
         if !prop_cols.contains("content_sha256") {
             tx.execute("ALTER TABLE proposals ADD COLUMN content_sha256 TEXT", [])?;
         }
+        if !prop_cols.contains("dismissed_at") {
+            tx.execute("ALTER TABLE proposals ADD COLUMN dismissed_at TEXT", [])?;
+        }
+        if !prop_cols.contains("updated_at") {
+            tx.execute("ALTER TABLE proposals ADD COLUMN updated_at TEXT", [])?;
+        }
 
         // Upgrade pre-existing databases whose `proposals` table lacks `ON DELETE CASCADE`,
         // purging any pre-existing orphaned proposals so the FK constraint is always satisfied.
@@ -232,12 +300,14 @@ impl VaultStore {
                     content TEXT NOT NULL,
                     content_sha256 TEXT,
                     status TEXT NOT NULL DEFAULT 'pending',
-                    created TEXT NOT NULL
+                    created TEXT NOT NULL,
+                    dismissed_at TEXT,
+                    updated_at TEXT
                 );
                 INSERT INTO proposals_v2 (
-                    id, note_id, source, kind, content, content_sha256, status, created
+                    id, note_id, source, kind, content, content_sha256, status, created, dismissed_at, updated_at
                 )
-                SELECT p.id, p.note_id, p.source, p.kind, p.content, p.content_sha256, p.status, p.created
+                SELECT p.id, p.note_id, p.source, p.kind, p.content, p.content_sha256, p.status, p.created, p.dismissed_at, p.updated_at
                 FROM proposals p
                 WHERE EXISTS (SELECT 1 FROM notes n WHERE n.id = p.note_id);
                 DROP TABLE proposals;
@@ -724,6 +794,118 @@ impl VaultStore {
         Ok(results)
     }
 
+    /// Load all currently Live notes (with preview), joined proposals across Live notes,
+    /// optional explicit Live note check, and optional FTS5/LIKE search hits in ONE SQLite
+    /// connection and ONE stat-only disk sync (zero N+1 opens).
+    pub fn load_live_snapshot(
+        &self,
+        req_note_id: Option<&str>,
+        workspace: Option<&str>,
+        query: Option<&str>,
+        max_hits: usize,
+    ) -> VaultResult<LiveVaultSnapshot> {
+        let mut conn = self.connect()?;
+        self.sync_from_disk_on_conn(&mut conn)?;
+
+        let now = Utc::now();
+        let now_us = now.timestamp_micros();
+
+        let mut live_notes: Vec<(Note, String)> = Vec::new();
+        let mut live_id_set: HashSet<String> = HashSet::new();
+        {
+            let mut stmt = conn.prepare(
+                "
+                SELECT n.id, n.title, n.body, n.live, n.live_until, n.workspace, n.pinned,
+                       n.created, n.updated, n.file_path,
+                       (SELECT COUNT(*) FROM proposals p WHERE p.note_id = n.id AND p.status = 'pending'),
+                       n.preview
+                FROM notes n
+                WHERE (n.live = 1 OR (n.live_until_us IS NOT NULL AND n.live_until_us > ?1))
+                ORDER BY n.pinned DESC, n.updated DESC
+                ",
+            )?;
+            let rows = stmt.query_map(params![now_us], |r| {
+                Ok((
+                    Note {
+                        id: r.get(0)?,
+                        title: r.get(1)?,
+                        body: r.get(2)?,
+                        live: r.get::<_, i64>(3)? != 0,
+                        live_until: r.get(4)?,
+                        workspace: r.get(5)?,
+                        pinned: r.get::<_, i64>(6)? != 0,
+                        created: r.get(7)?,
+                        updated: r.get(8)?,
+                        file_path: r.get(9)?,
+                        pending_proposals: r.get::<_, i64>(10)? as usize,
+                    },
+                    r.get::<_, String>(11)?,
+                ))
+            })?;
+            for row in rows {
+                let (note, preview) = row?;
+                if note.is_live_at(now) {
+                    live_id_set.insert(note.id.clone());
+                    live_notes.push((note, preview));
+                }
+            }
+        }
+
+        let explicit_note = if let Some(nid) = req_note_id {
+            match live_notes.iter().find(|(n, _)| n.id == nid) {
+                Some((note, _)) => Some(note.clone()),
+                None => return Err(VaultError::NoteNotLive(nid.to_string())),
+            }
+        } else {
+            None
+        };
+
+        let mut proposals_by_note: HashMap<String, Vec<Proposal>> =
+            HashMap::with_capacity(live_notes.len());
+        {
+            let mut stmt = conn.prepare(
+                "
+                SELECT p.id, p.note_id, p.source, p.kind, p.content, p.status, p.created
+                FROM proposals p
+                JOIN notes n ON n.id = p.note_id
+                WHERE (n.live = 1 OR (n.live_until_us IS NOT NULL AND n.live_until_us > ?1))
+                  AND p.status IN ('pending', 'accepted', 'dismissed')
+                ORDER BY p.created DESC, p.id DESC
+                ",
+            )?;
+            let rows = stmt.query_map(params![now_us], map_proposal_row)?;
+            for row in rows {
+                let prop = row?;
+                if live_id_set.contains(&prop.note_id) {
+                    proposals_by_note
+                        .entry(prop.note_id.clone())
+                        .or_default()
+                        .push(prop);
+                }
+            }
+        }
+
+        let search_hits = match query.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(q) => Some(search_notes_on_conn(
+                &conn,
+                q,
+                workspace,
+                true,
+                max_hits,
+                0,
+                now,
+            )?),
+            None => None,
+        };
+
+        Ok(LiveVaultSnapshot {
+            live_notes,
+            proposals_by_note,
+            search_hits,
+            explicit_note,
+        })
+    }
+
     pub fn search_notes(
         &self,
         query: &str,
@@ -744,106 +926,7 @@ impl VaultStore {
     ) -> VaultResult<Vec<NoteSummary>> {
         let mut conn = self.connect()?;
         self.sync_from_disk_on_conn(&mut conn)?;
-
-        let trimmed = query.trim();
-        let clamped_limit = limit.clamp(1, 100);
-        if trimmed.is_empty() {
-            let all = list_notes_on_conn(&conn, workspace, live_only)?;
-            return Ok(all.into_iter().skip(offset).take(clamped_limit).collect());
-        }
-
-        let ws_filter = workspace.map(str::trim).filter(|s| !s.is_empty());
-        let now = Utc::now();
-        let now_us = now.timestamp_micros();
-
-        if let Some(fts_query) = build_fts_query(trimmed) {
-            let sql = "
-                SELECT n.id, n.title, n.preview, n.live, n.live_until, n.workspace, n.pinned,
-                       n.created, n.updated,
-                       (SELECT COUNT(*) FROM proposals p WHERE p.note_id = n.id AND p.status = 'pending')
-                FROM notes_fts f
-                JOIN notes n ON n.id = f.id
-                WHERE notes_fts MATCH ?1
-                  AND (?2 = 0 OR n.live = 1 OR (n.live_until_us IS NOT NULL AND n.live_until_us > ?3))
-                  AND (?4 IS NULL OR lower(COALESCE(n.workspace, '')) = lower(?4))
-                ORDER BY bm25(notes_fts, 0.0, 4.0, 1.0, 2.0), n.updated DESC
-                LIMIT ?5 OFFSET ?6
-            ";
-
-            let mut stmt = conn.prepare(sql)?;
-            let rows = stmt.query_map(
-                params![
-                    fts_query,
-                    if live_only { 1 } else { 0 },
-                    now_us,
-                    ws_filter,
-                    clamped_limit as i64,
-                    offset as i64
-                ],
-                map_note_summary_row,
-            );
-
-            if let Ok(iter) = rows {
-                let mut results = Vec::new();
-                let mut fts_ok = true;
-                for row in iter {
-                    match row {
-                        Ok(item) => {
-                            if !live_only || item.is_live_at(now) {
-                                results.push(item);
-                            }
-                        }
-                        Err(_) => {
-                            fts_ok = false;
-                            break;
-                        }
-                    }
-                }
-                if fts_ok {
-                    return Ok(results);
-                }
-            }
-        }
-
-        // Escaped LIKE fallback for pure-punctuation queries or FTS syntax fallback.
-        let escaped = escape_like_pattern(&trimmed.to_lowercase());
-        let pattern = format!("%{escaped}%");
-        let mut fallback = conn.prepare(
-            "
-            SELECT n.id, n.title, n.preview, n.live, n.live_until, n.workspace, n.pinned,
-                   n.created, n.updated,
-                   (SELECT COUNT(*) FROM proposals p WHERE p.note_id = n.id AND p.status = 'pending')
-            FROM notes n
-            WHERE (
-                lower(n.title) LIKE ?1 ESCAPE '\\'
-                OR lower(n.body) LIKE ?1 ESCAPE '\\'
-                OR lower(COALESCE(n.workspace, '')) LIKE ?1 ESCAPE '\\'
-            )
-              AND (?2 = 0 OR n.live = 1 OR (n.live_until_us IS NOT NULL AND n.live_until_us > ?3))
-              AND (?4 IS NULL OR lower(COALESCE(n.workspace, '')) = lower(?4))
-            ORDER BY n.updated DESC
-            LIMIT ?5 OFFSET ?6
-            ",
-        )?;
-        let iter = fallback.query_map(
-            params![
-                pattern,
-                if live_only { 1 } else { 0 },
-                now_us,
-                ws_filter,
-                clamped_limit as i64,
-                offset as i64
-            ],
-            map_note_summary_row,
-        )?;
-        let mut results = Vec::new();
-        for row in iter {
-            let item = row?;
-            if !live_only || item.is_live_at(now) {
-                results.push(item);
-            }
-        }
-        Ok(results)
+        search_notes_on_conn(&conn, query, workspace, live_only, limit, offset, Utc::now())
     }
 
     pub fn add_proposal(
@@ -874,7 +957,13 @@ impl VaultStore {
                 truncate_utf8_bytes(s, MAX_PROPOSAL_SOURCE_BYTES).to_string()
             }
         };
-        let content_hash = sha256_hex(trimmed_content.as_bytes());
+        let norm_content = normalize_proposal_content(trimmed_content);
+        let norm_hash = sha256_hex(norm_content.as_bytes());
+        let legacy_raw_hash = sha256_hex(trimmed_content.as_bytes());
+        let now = Utc::now();
+        let now_str = now.to_rfc3339();
+        let pending_ttl_cutoff = now - chrono::Duration::days(PROPOSAL_PENDING_TTL_DAYS);
+        let dismiss_cooldown_cutoff = now - chrono::Duration::days(PROPOSAL_DISMISS_COOLDOWN_DAYS);
 
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -892,36 +981,147 @@ impl VaultStore {
                 return Err(VaultError::InvalidId(bad_id));
             }
         };
-        if !live_note.is_live_at(Utc::now()) {
+        if !live_note.is_live_at(now) {
             tx.commit()?;
             return Err(VaultError::NoteNotLive(note_id.to_string()));
         }
 
-        // Deduplicate pending proposals on (note_id, kind, sha256(content))
-        let existing: Option<Proposal> = tx
-            .query_row(
+        // 1. Auto-expire stale pending proposals on this note older than PROPOSAL_PENDING_TTL_DAYS.
+        //    Uses status='expired' (NOT 'dismissed') so automatic TTL expiration never triggers
+        //    the 7-day user-dismissal cooldown or masquerades as an explicit user rejection.
+        let stale_pending_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id, created FROM proposals WHERE note_id = ?1 AND status = 'pending'",
+            )?;
+            let rows = stmt.query_map(params![note_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut expired = Vec::new();
+            for row in rows {
+                let (pid, created_str) = row?;
+                if parse_rfc3339_utc(&created_str).is_some_and(|dt| dt < pending_ttl_cutoff) {
+                    expired.push(pid);
+                }
+            }
+            expired
+        };
+        for stale_id in stale_pending_ids {
+            tx.execute(
+                "UPDATE proposals SET status = 'expired', updated_at = ?1 WHERE id = ?2 AND status = 'pending'",
+                params![now_str, stale_id],
+            )?;
+        }
+
+        // 2. Deduplicate pending proposals on (note_id, kind) using normalized content hash
+        //    (matching both normalized SHA-256 and legacy pre-migration raw SHA-256 / content).
+        let pending_dup: Option<Proposal> = {
+            let mut stmt = tx.prepare(
                 "
-                SELECT id, note_id, source, kind, content, status, created
+                SELECT id, note_id, source, kind, content, status, created, content_sha256
                 FROM proposals
                 WHERE note_id = ?1
                   AND status = 'pending'
                   AND kind = ?2
-                  AND (content_sha256 = ?3 OR (content_sha256 IS NULL AND content = ?4))
-                ORDER BY created DESC
-                LIMIT 1
+                ORDER BY created DESC, id DESC
                 ",
-                params![note_id, kind.as_str(), content_hash, trimmed_content],
-                map_proposal_row,
-            )
-            .optional()?;
+            )?;
+            let rows = stmt.query_map(params![note_id, kind.as_str()], |r| {
+                Ok((map_proposal_row(r)?, r.get::<_, Option<String>>(7)?))
+            })?;
+            let mut found = None;
+            for row in rows {
+                let (prop, stored_hash) = row?;
+                let matches = stored_hash.as_deref() == Some(norm_hash.as_str())
+                    || stored_hash.as_deref() == Some(legacy_raw_hash.as_str())
+                    || normalize_proposal_content(&prop.content) == norm_content;
+                if matches {
+                    found = Some(prop);
+                    break;
+                }
+            }
+            found
+        };
 
-        if let Some(dup) = existing {
+        if let Some(dup) = pending_dup {
             tx.execute(
-                "UPDATE proposals SET content_sha256 = ?1 WHERE id = ?2 AND content_sha256 IS NULL",
-                params![content_hash, dup.id],
+                "UPDATE proposals SET content_sha256 = ?1 WHERE id = ?2 AND (content_sha256 IS NULL OR content_sha256 != ?1)",
+                params![norm_hash, dup.id],
             )?;
             tx.commit()?;
             return Ok(dup);
+        }
+
+        // 3. Enforce 7-day dismissal cooldown: suppress re-creation of recently dismissed
+        //    whispers with equivalent normalized content on the same (note_id, kind).
+        let suppressed_dismissed: Option<Proposal> = {
+            let mut stmt = tx.prepare(
+                "
+                SELECT id, note_id, source, kind, content, status, created, content_sha256, dismissed_at
+                FROM proposals
+                WHERE note_id = ?1
+                  AND status = 'dismissed'
+                  AND kind = ?2
+                ORDER BY COALESCE(dismissed_at, created) DESC, id DESC
+                ",
+            )?;
+            let rows = stmt.query_map(params![note_id, kind.as_str()], |r| {
+                Ok((
+                    map_proposal_row(r)?,
+                    r.get::<_, Option<String>>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                ))
+            })?;
+            let mut found = None;
+            for row in rows {
+                let (prop, stored_hash, dismissed_at) = row?;
+                let matches = stored_hash.as_deref() == Some(norm_hash.as_str())
+                    || stored_hash.as_deref() == Some(legacy_raw_hash.as_str())
+                    || normalize_proposal_content(&prop.content) == norm_content;
+                if !matches {
+                    continue;
+                }
+                let effective_ts = dismissed_at
+                    .as_deref()
+                    .and_then(parse_rfc3339_utc)
+                    .or_else(|| parse_rfc3339_utc(&prop.created));
+                if effective_ts.is_some_and(|dt| dt >= dismiss_cooldown_cutoff) {
+                    found = Some(prop);
+                    break;
+                }
+            }
+            found
+        };
+
+        if let Some(suppressed) = suppressed_dismissed {
+            tx.execute(
+                "UPDATE proposals SET content_sha256 = ?1 WHERE id = ?2 AND (content_sha256 IS NULL OR content_sha256 != ?1)",
+                params![norm_hash, suppressed.id],
+            )?;
+            tx.commit()?;
+            return Ok(suppressed);
+        }
+
+        // 4. Enforce per-note pending cap by auto-evicting oldest excess pending proposals.
+        //    Uses status='evicted' (NOT 'dismissed') so cap eviction never triggers the
+        //    7-day user-dismissal cooldown or masquerades as an explicit user rejection.
+        let existing_pending_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT id FROM proposals WHERE note_id = ?1 AND status = 'pending' ORDER BY created DESC, id DESC",
+            )?;
+            let rows = stmt.query_map(params![note_id], |r| r.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+        if existing_pending_ids.len() >= MAX_PENDING_PROPOSALS_PER_NOTE {
+            for overflow_id in &existing_pending_ids[MAX_PENDING_PROPOSALS_PER_NOTE - 1..] {
+                tx.execute(
+                    "UPDATE proposals SET status = 'evicted', updated_at = ?1 WHERE id = ?2 AND status = 'pending'",
+                    params![now_str, overflow_id],
+                )?;
+            }
         }
 
         let proposal = Proposal {
@@ -931,13 +1131,13 @@ impl VaultStore {
             kind,
             content: trimmed_content.to_string(),
             status: ProposalStatus::Pending,
-            created: Utc::now().to_rfc3339(),
+            created: now_str,
         };
 
         tx.execute(
             "
-            INSERT INTO proposals (id, note_id, source, kind, content, content_sha256, status, created)
-            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+            INSERT INTO proposals (id, note_id, source, kind, content, content_sha256, status, created, dismissed_at, updated_at)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, NULL, ?8)
             ",
             params![
                 proposal.id,
@@ -945,7 +1145,7 @@ impl VaultStore {
                 proposal.source,
                 proposal.kind.as_str(),
                 proposal.content,
-                content_hash,
+                norm_hash,
                 proposal.status.as_str(),
                 proposal.created,
             ],
@@ -967,7 +1167,10 @@ impl VaultStore {
             SELECT id, note_id, source, kind, content, status, created
             FROM proposals
             WHERE note_id = ?1
-              AND (?2 IS NULL OR status = ?2)
+              AND (
+                    (?2 IS NULL AND status IN ('pending', 'accepted', 'dismissed'))
+                    OR status = ?2
+                  )
             ORDER BY created DESC
             ",
         )?;
@@ -977,6 +1180,203 @@ impl VaultStore {
             list.push(row?);
         }
         Ok(list)
+    }
+
+    /// Strictly read-only lookup of a proposal's raw SQLite status string
+    /// (`pending | accepted | dismissed | expired | evicted`). Performs zero DB writes.
+    pub fn proposal_raw_status(&self, proposal_id: &str) -> VaultResult<Option<String>> {
+        let Some(conn) = self.connect_readonly()? else {
+            return Ok(None);
+        };
+        let status: Option<String> = conn
+            .query_row(
+                "SELECT status FROM proposals WHERE id = ?1",
+                params![proposal_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(status)
+    }
+
+    /// Strictly read-only, Wall-5-safe lookup of proposal lifecycle status by `[ref:<tag>]`.
+    /// Opens `.index.db` with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON` (zero writes),
+    /// verifies live status both in SQLite and against on-disk frontmatter (closing TOCTOU),
+    /// and reports `"not_found"` identically for missing tags and proposals on Private/non-Live notes.
+    pub fn lookup_live_ref_tag_statuses(
+        &self,
+        ref_tags: &[String],
+    ) -> VaultResult<BTreeMap<String, RefTagReceipt>> {
+        let mut requested: Vec<(String, String)> = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        for raw in ref_tags {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if seen_keys.insert(trimmed.to_string()) {
+                requested.push((trimmed.to_string(), format!("[ref:{}]", trimmed.to_ascii_lowercase())));
+            }
+        }
+
+        let mut results: BTreeMap<String, RefTagReceipt> = BTreeMap::new();
+        for (orig, _) in &requested {
+            results.insert(
+                orig.clone(),
+                RefTagReceipt {
+                    status: "not_found".to_string(),
+                    proposal_id: None,
+                    updated_at: None,
+                },
+            );
+        }
+        if requested.is_empty() {
+            return Ok(results);
+        }
+
+        let Some(conn) = self.connect_readonly()? else {
+            return Ok(results);
+        };
+
+        let prop_cols = table_columns(&conn, "proposals")?;
+        if !prop_cols.contains("status") {
+            return Ok(results);
+        }
+        let updated_expr = if prop_cols.contains("updated_at") && prop_cols.contains("dismissed_at") {
+            "COALESCE(p.updated_at, p.dismissed_at, p.created)"
+        } else if prop_cols.contains("dismissed_at") {
+            "COALESCE(p.dismissed_at, p.created)"
+        } else {
+            "p.created"
+        };
+
+        let now = Utc::now();
+        let now_us = now.timestamp_micros();
+        let sql = format!(
+            "
+            SELECT p.id, p.note_id, p.source, p.content, p.status, p.created, {updated_expr},
+                   n.live, n.live_until
+            FROM proposals p
+            JOIN notes n ON n.id = p.note_id
+            WHERE (n.live = 1 OR (n.live_until_us IS NOT NULL AND n.live_until_us > ?1))
+            ORDER BY p.created DESC, p.id DESC
+            "
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![now_us], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, i64>(7)? != 0,
+                r.get::<_, Option<String>>(8)?,
+            ))
+        })?;
+
+        // Cache read-only disk verification per note_id so a recently-flipped Private note
+        // on disk is excluded immediately with zero SQLite writes.
+        let mut disk_live_cache: HashMap<String, bool> = HashMap::new();
+        // Track best match per requested ref_tag: (updated_us, created_us, status_rank, id, status, updated_at)
+        let mut best_by_tag: HashMap<String, (i64, i64, u8, String, String, String)> =
+            HashMap::new();
+
+        for row in rows {
+            let (pid, note_id, source, content, raw_status, created, updated_at, db_live, db_live_until) =
+                row?;
+            let db_is_live = db_live
+                || db_live_until
+                    .as_deref()
+                    .and_then(parse_rfc3339_utc)
+                    .is_some_and(|dt| dt > now);
+            if !db_is_live {
+                continue;
+            }
+
+            let hay = format!("{} {}", content, source).to_ascii_lowercase();
+            let mut matched_tags: Vec<&str> = Vec::new();
+            for (orig, needle) in &requested {
+                if hay.contains(needle.as_str()) {
+                    matched_tags.push(orig.as_str());
+                }
+            }
+            if matched_tags.is_empty() {
+                continue;
+            }
+
+            let note_live_on_disk = *disk_live_cache.entry(note_id.clone()).or_insert_with(|| {
+                let Ok(path) = self.note_path(&note_id) else {
+                    return false;
+                };
+                let Ok(raw) = fs::read_to_string(&path) else {
+                    return false;
+                };
+                let fallback_ts = file_modified_iso(&path);
+                let (meta, _) = parse_markdown(&raw, &note_id, &fallback_ts);
+                meta.id == note_id && meta.is_live_at(now)
+            });
+            if !note_live_on_disk {
+                continue;
+            }
+
+            let norm_status = match raw_status.trim().to_ascii_lowercase().as_str() {
+                "pending" => "pending",
+                "accepted" => "accepted",
+                "dismissed" => "dismissed",
+                "expired" => "expired",
+                "evicted" => "evicted",
+                _ => continue,
+            };
+            let st_rank: u8 = match norm_status {
+                "accepted" => 5,
+                "dismissed" => 4,
+                "pending" => 3,
+                "expired" => 2,
+                "evicted" => 1,
+                _ => 0,
+            };
+            let upd_us = parse_rfc3339_utc(&updated_at)
+                .map(|dt| dt.timestamp_micros())
+                .unwrap_or(i64::MIN);
+            let crt_us = parse_rfc3339_utc(&created)
+                .map(|dt| dt.timestamp_micros())
+                .unwrap_or(i64::MIN);
+
+            for tag in matched_tags {
+                let cand = (
+                    upd_us,
+                    crt_us,
+                    st_rank,
+                    pid.clone(),
+                    norm_status.to_string(),
+                    updated_at.clone(),
+                );
+                let replace = match best_by_tag.get(tag) {
+                    None => true,
+                    Some(cur) => {
+                        (cand.0, cand.1, cand.2, cand.3.as_str())
+                            > (cur.0, cur.1, cur.2, cur.3.as_str())
+                    }
+                };
+                if replace {
+                    best_by_tag.insert(tag.to_string(), cand);
+                }
+            }
+        }
+
+        for (tag, (_, _, _, pid, st, upd)) in best_by_tag {
+            results.insert(
+                tag,
+                RefTagReceipt {
+                    status: st,
+                    proposal_id: Some(pid),
+                    updated_at: Some(upd),
+                },
+            );
+        }
+        Ok(results)
     }
 
     pub fn accept_proposal(&self, proposal_id: &str) -> VaultResult<Note> {
@@ -1005,9 +1405,10 @@ impl VaultStore {
             .ok_or_else(|| VaultError::ProposalNotFound(proposal_id.to_string()))?;
 
         // Atomic CAS guard: only transitions once from pending -> accepted.
+        let accept_now = Utc::now().to_rfc3339();
         let claimed = tx.execute(
-            "UPDATE proposals SET status = 'accepted' WHERE id = ?1 AND status = 'pending'",
-            params![proposal_id],
+            "UPDATE proposals SET status = 'accepted', updated_at = ?2 WHERE id = ?1 AND status = 'pending'",
+            params![proposal_id, accept_now],
         )?;
         if claimed == 0 {
             // Already accepted or dismissed: strictly idempotent, never re-apply body mutation.
@@ -1088,9 +1489,10 @@ impl VaultStore {
     pub fn dismiss_proposal(&self, proposal_id: &str) -> VaultResult<()> {
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now_str = Utc::now().to_rfc3339();
         let affected = tx.execute(
-            "UPDATE proposals SET status = 'dismissed' WHERE id = ?1 AND status = 'pending'",
-            params![proposal_id],
+            "UPDATE proposals SET status = 'dismissed', dismissed_at = ?2, updated_at = ?2 WHERE id = ?1 AND status = 'pending'",
+            params![proposal_id, now_str],
         )?;
         if affected == 0 {
             let existing_status: Option<String> = tx
@@ -1380,10 +1782,122 @@ fn schema_is_current(conn: &Connection) -> rusqlite::Result<bool> {
         }
     }
     let prop_cols = table_columns(conn, "proposals")?;
-    if !prop_cols.contains("content_sha256") {
+    if !prop_cols.contains("content_sha256")
+        || !prop_cols.contains("dismissed_at")
+        || !prop_cols.contains("updated_at")
+    {
         return Ok(false);
     }
     proposals_has_cascade_fk(conn)
+}
+
+fn search_notes_on_conn(
+    conn: &Connection,
+    query: &str,
+    workspace: Option<&str>,
+    live_only: bool,
+    limit: usize,
+    offset: usize,
+    now: chrono::DateTime<Utc>,
+) -> VaultResult<Vec<NoteSummary>> {
+    let trimmed = query.trim();
+    let clamped_limit = limit.clamp(1, 100);
+    if trimmed.is_empty() {
+        let all = list_notes_on_conn(conn, workspace, live_only)?;
+        return Ok(all.into_iter().skip(offset).take(clamped_limit).collect());
+    }
+
+    let ws_filter = workspace.map(str::trim).filter(|s| !s.is_empty());
+    let now_us = now.timestamp_micros();
+
+    if let Some(fts_query) = build_fts_query(trimmed) {
+        let sql = "
+            SELECT n.id, n.title, n.preview, n.live, n.live_until, n.workspace, n.pinned,
+                   n.created, n.updated,
+                   (SELECT COUNT(*) FROM proposals p WHERE p.note_id = n.id AND p.status = 'pending')
+            FROM notes_fts f
+            JOIN notes n ON n.id = f.id
+            WHERE notes_fts MATCH ?1
+              AND (?2 = 0 OR n.live = 1 OR (n.live_until_us IS NOT NULL AND n.live_until_us > ?3))
+              AND (?4 IS NULL OR lower(COALESCE(n.workspace, '')) = lower(?4))
+            ORDER BY bm25(notes_fts, 0.0, 4.0, 1.0, 2.0), n.updated DESC
+            LIMIT ?5 OFFSET ?6
+        ";
+
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(
+            params![
+                fts_query,
+                if live_only { 1 } else { 0 },
+                now_us,
+                ws_filter,
+                clamped_limit as i64,
+                offset as i64
+            ],
+            map_note_summary_row,
+        );
+
+        if let Ok(iter) = rows {
+            let mut results = Vec::new();
+            let mut fts_ok = true;
+            for row in iter {
+                match row {
+                    Ok(item) => {
+                        if !live_only || item.is_live_at(now) {
+                            results.push(item);
+                        }
+                    }
+                    Err(_) => {
+                        fts_ok = false;
+                        break;
+                    }
+                }
+            }
+            if fts_ok {
+                return Ok(results);
+            }
+        }
+    }
+
+    // Escaped LIKE fallback for pure-punctuation queries or FTS syntax fallback.
+    let escaped = escape_like_pattern(&trimmed.to_lowercase());
+    let pattern = format!("%{escaped}%");
+    let mut fallback = conn.prepare(
+        "
+        SELECT n.id, n.title, n.preview, n.live, n.live_until, n.workspace, n.pinned,
+               n.created, n.updated,
+               (SELECT COUNT(*) FROM proposals p WHERE p.note_id = n.id AND p.status = 'pending')
+        FROM notes n
+        WHERE (
+            lower(n.title) LIKE ?1 ESCAPE '\\'
+            OR lower(n.body) LIKE ?1 ESCAPE '\\'
+            OR lower(COALESCE(n.workspace, '')) LIKE ?1 ESCAPE '\\'
+        )
+          AND (?2 = 0 OR n.live = 1 OR (n.live_until_us IS NOT NULL AND n.live_until_us > ?3))
+          AND (?4 IS NULL OR lower(COALESCE(n.workspace, '')) = lower(?4))
+        ORDER BY n.updated DESC
+        LIMIT ?5 OFFSET ?6
+        ",
+    )?;
+    let iter = fallback.query_map(
+        params![
+            pattern,
+            if live_only { 1 } else { 0 },
+            now_us,
+            ws_filter,
+            clamped_limit as i64,
+            offset as i64
+        ],
+        map_note_summary_row,
+    )?;
+    let mut results = Vec::new();
+    for row in iter {
+        let item = row?;
+        if !live_only || item.is_live_at(now) {
+            results.push(item);
+        }
+    }
+    Ok(results)
 }
 
 fn list_notes_on_conn(
@@ -1476,13 +1990,19 @@ fn map_note_summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<NoteSummary> 
 fn map_proposal_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Proposal> {
     let kind_str: String = r.get(3)?;
     let st_str: String = r.get(5)?;
+    let status = match st_str.trim().to_ascii_lowercase().as_str() {
+        "pending" => ProposalStatus::Pending,
+        "accepted" => ProposalStatus::Accepted,
+        "dismissed" | "expired" | "evicted" => ProposalStatus::Dismissed,
+        _ => ProposalStatus::parse(&st_str),
+    };
     Ok(Proposal {
         id: r.get(0)?,
         note_id: r.get(1)?,
         source: r.get(2)?,
         kind: ProposalKind::parse(&kind_str),
         content: r.get(4)?,
-        status: ProposalStatus::parse(&st_str),
+        status,
         created: r.get(6)?,
     })
 }
@@ -2507,6 +3027,422 @@ mod tests {
         assert!(
             leftover_temps.is_empty(),
             "atomic stamp updates must not leak temp/bak files: {leftover_temps:?}"
+        );
+    }
+
+    #[test]
+    fn whisper_hygiene_normalized_dedup_7d_dismiss_cooldown_14d_ttl_and_cap() {
+        let dir = TempDir::new().unwrap();
+        let store = VaultStore::open(dir.path()).unwrap();
+        let note = store
+            .create_note(Some("# Hygiene Hub\n\nBody.".into()), Some("Research".into()), true)
+            .unwrap();
+
+        // 1. Normalized dedup (case + whitespace collapse)
+        let p1 = store
+            .add_proposal(&note.id, "Agent A", ProposalKind::Insight, "Check   Leech\n\tN=17")
+            .unwrap();
+        let p1_dup = store
+            .add_proposal(&note.id, "Agent B", ProposalKind::Insight, "  check leech n=17 ")
+            .unwrap();
+        assert_eq!(p1.id, p1_dup.id);
+        assert_eq!(p1_dup.status, ProposalStatus::Pending);
+
+        // 2. 7-day dismissal cooldown suppresses re-proposing equivalent whisper
+        store.dismiss_proposal(&p1.id).unwrap();
+        let suppressed = store
+            .add_proposal(&note.id, "Agent C", ProposalKind::Insight, "CHECK   LEECH N=17")
+            .unwrap();
+        assert_eq!(suppressed.id, p1.id);
+        assert_eq!(suppressed.status, ProposalStatus::Dismissed);
+        assert!(
+            store
+                .list_proposals(&note.id, Some(ProposalStatus::Pending))
+                .unwrap()
+                .is_empty(),
+            "dismissed whisper must stay suppressed within 7-day cooldown"
+        );
+
+        // 3. After cooldown elapses (> 7 days), re-proposing succeeds with a fresh Pending row
+        let old_dismiss = (Utc::now() - chrono::Duration::days(PROPOSAL_DISMISS_COOLDOWN_DAYS + 1))
+            .to_rfc3339();
+        {
+            let conn = store.connect().unwrap();
+            conn.execute(
+                "UPDATE proposals SET dismissed_at = ?1 WHERE id = ?2",
+                params![old_dismiss, p1.id],
+            )
+            .unwrap();
+        }
+        let reproposed = store
+            .add_proposal(&note.id, "Agent D", ProposalKind::Insight, "Check Leech N=17")
+            .unwrap();
+        assert_ne!(reproposed.id, p1.id);
+        assert_eq!(reproposed.status, ProposalStatus::Pending);
+
+        // 4. 14-day pending TTL auto-expires stale pending proposals on subsequent add_proposal
+        let stale_created =
+            (Utc::now() - chrono::Duration::days(PROPOSAL_PENDING_TTL_DAYS + 2)).to_rfc3339();
+        {
+            let conn = store.connect().unwrap();
+            conn.execute(
+                "UPDATE proposals SET created = ?1 WHERE id = ?2",
+                params![stale_created, reproposed.id],
+            )
+            .unwrap();
+        }
+        let fresh = store
+            .add_proposal(&note.id, "Agent E", ProposalKind::Task, "Fresh distinct task")
+            .unwrap();
+        assert_eq!(fresh.status, ProposalStatus::Pending);
+        let pending_after_ttl = store
+            .list_proposals(&note.id, Some(ProposalStatus::Pending))
+            .unwrap();
+        assert_eq!(pending_after_ttl.len(), 1);
+        assert_eq!(pending_after_ttl[0].id, fresh.id);
+
+        // 5. Per-note pending cap (MAX_PENDING_PROPOSALS_PER_NOTE) auto-expires oldest excess
+        for i in 0..(MAX_PENDING_PROPOSALS_PER_NOTE + 5) {
+            store
+                .add_proposal(
+                    &note.id,
+                    "Agent Batch",
+                    ProposalKind::Insight,
+                    &format!("Distinct batch insight #{i}"),
+                )
+                .unwrap();
+        }
+        let capped_pending = store
+            .list_proposals(&note.id, Some(ProposalStatus::Pending))
+            .unwrap();
+        assert_eq!(capped_pending.len(), MAX_PENDING_PROPOSALS_PER_NOTE);
+    }
+
+    #[test]
+    fn load_live_snapshot_single_pass_filters_private_and_joins_proposals() {
+        let dir = TempDir::new().unwrap();
+        let store = VaultStore::open(dir.path()).unwrap();
+        let live_a = store
+            .create_note(
+                Some("# Alpha Quantum Lattice\n\nBody A.".into()),
+                Some("Research".into()),
+                true,
+            )
+            .unwrap();
+        let live_b = store
+            .create_note(
+                Some("# Beta Systems\n\nBody B.".into()),
+                Some("Engram".into()),
+                true,
+            )
+            .unwrap();
+        let priv_n = store
+            .create_note(
+                Some("# Private Alpha\n\nSECRET_999".into()),
+                Some("Research".into()),
+                false,
+            )
+            .unwrap();
+        store
+            .add_proposal(&live_a.id, "Radar", ProposalKind::Insight, "Alpha whisper")
+            .unwrap();
+
+        let snap = store
+            .load_live_snapshot(Some(&live_a.id), Some("Research"), Some("Alpha"), 50)
+            .unwrap();
+        assert_eq!(snap.live_notes.len(), 2);
+        assert_eq!(snap.explicit_note.as_ref().map(|n| n.id.as_str()), Some(live_a.id.as_str()));
+        assert_eq!(snap.proposals_by_note.get(&live_a.id).map(Vec::len), Some(1));
+        assert!(snap.proposals_by_note.get(&live_b.id).is_none());
+        assert!(!snap.proposals_by_note.contains_key(&priv_n.id));
+        let hits = snap.search_hits.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, live_a.id);
+
+        // Explicitly requesting private or nonexistent note fails uniformly with NoteNotLive
+        assert!(matches!(
+            store.load_live_snapshot(Some(&priv_n.id), None, None, 50),
+            Err(VaultError::NoteNotLive(_))
+        ));
+        assert!(matches!(
+            store.load_live_snapshot(Some("does-not-exist"), None, None, 50),
+            Err(VaultError::NoteNotLive(_))
+        ));
+    }
+
+    #[test]
+    fn expired_and_evicted_separate_from_user_dismissed_and_never_trigger_cooldown() {
+        let dir = TempDir::new().unwrap();
+        let store = VaultStore::open(dir.path()).unwrap();
+        let note = store
+            .create_note(Some("# Lifecycle Note\n\nBody.".into()), Some("Research".into()), true)
+            .unwrap();
+
+        // 1. TTL auto-expiration transitions to 'expired' (NOT 'dismissed') and does NOT trigger 7d cooldown.
+        let p_ttl = store
+            .add_proposal(
+                &note.id,
+                "Radar",
+                ProposalKind::Insight,
+                "Check sphere bound [ref:ttl_tag_1]",
+            )
+            .unwrap();
+        let stale_created =
+            (Utc::now() - chrono::Duration::days(PROPOSAL_PENDING_TTL_DAYS + 2)).to_rfc3339();
+        {
+            let conn = store.connect().unwrap();
+            conn.execute(
+                "UPDATE proposals SET created = ?1 WHERE id = ?2",
+                params![stale_created, p_ttl.id],
+            )
+            .unwrap();
+        }
+        // Adding an unrelated proposal triggers TTL sweep on p_ttl.
+        let _trigger = store
+            .add_proposal(&note.id, "Radar", ProposalKind::Task, "Trigger TTL sweep")
+            .unwrap();
+        assert_eq!(
+            store.proposal_raw_status(&p_ttl.id).unwrap().as_deref(),
+            Some("expired"),
+            "TTL-aged proposal must transition to 'expired', not 'dismissed'"
+        );
+        assert!(
+            store
+                .list_proposals(&note.id, Some(ProposalStatus::Dismissed))
+                .unwrap()
+                .is_empty(),
+            "expired proposal must never masquerade as user-dismissed"
+        );
+        // Re-proposing the exact same content immediately MUST succeed (no 7-day dismissal cooldown!).
+        let p_ttl_re = store
+            .add_proposal(
+                &note.id,
+                "Radar",
+                ProposalKind::Insight,
+                "Check sphere bound [ref:ttl_tag_1]",
+            )
+            .unwrap();
+        assert_ne!(p_ttl_re.id, p_ttl.id);
+        assert_eq!(p_ttl_re.status, ProposalStatus::Pending);
+
+        // 2. Per-note cap eviction transitions oldest excess to 'evicted' (NOT 'dismissed')
+        //    and does NOT trigger 7-day dismissal cooldown.
+        let note2 = store
+            .create_note(Some("# Cap Note\n\nBody.".into()), Some("Research".into()), true)
+            .unwrap();
+        let first_evicted = store
+            .add_proposal(
+                &note2.id,
+                "Radar",
+                ProposalKind::Insight,
+                "Oldest cap candidate [ref:evict_tag_1]",
+            )
+            .unwrap();
+        // Force an earlier created timestamp on first_evicted so ORDER BY created DESC deterministically evicts it.
+        {
+            let conn = store.connect().unwrap();
+            let older = (Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+            conn.execute(
+                "UPDATE proposals SET created = ?1 WHERE id = ?2",
+                params![older, first_evicted.id],
+            )
+            .unwrap();
+        }
+        for i in 0..MAX_PENDING_PROPOSALS_PER_NOTE {
+            store
+                .add_proposal(
+                    &note2.id,
+                    "Radar",
+                    ProposalKind::Insight,
+                    &format!("Newer cap item #{i}"),
+                )
+                .unwrap();
+        }
+        assert_eq!(
+            store.proposal_raw_status(&first_evicted.id).unwrap().as_deref(),
+            Some("evicted"),
+            "cap-overflow proposal must transition to 'evicted', not 'dismissed'"
+        );
+        assert!(
+            store
+                .list_proposals(&note2.id, Some(ProposalStatus::Dismissed))
+                .unwrap()
+                .is_empty(),
+            "evicted proposal must never masquerade as user-dismissed"
+        );
+        // Re-proposing the evicted proposal's content immediately MUST succeed with a fresh Pending row.
+        let p_evict_re = store
+            .add_proposal(
+                &note2.id,
+                "Radar",
+                ProposalKind::Insight,
+                "Oldest cap candidate [ref:evict_tag_1]",
+            )
+            .unwrap();
+        assert_ne!(p_evict_re.id, first_evicted.id);
+        assert_eq!(p_evict_re.status, ProposalStatus::Pending);
+
+        // 3. Explicit user dismissal STILL sets 'dismissed' and STILL enforces the 7-day cooldown.
+        let p_user = store
+            .add_proposal(&note.id, "Radar", ProposalKind::Insight, "User rejected whisper")
+            .unwrap();
+        store.dismiss_proposal(&p_user.id).unwrap();
+        assert_eq!(
+            store.proposal_raw_status(&p_user.id).unwrap().as_deref(),
+            Some("dismissed")
+        );
+        let suppressed = store
+            .add_proposal(&note.id, "Radar", ProposalKind::Insight, "user rejected whisper")
+            .unwrap();
+        assert_eq!(suppressed.id, p_user.id);
+        assert_eq!(suppressed.status, ProposalStatus::Dismissed);
+    }
+
+    #[test]
+    fn lookup_live_ref_tag_statuses_readonly_zero_writes_and_wall5() {
+        let dir = TempDir::new().unwrap();
+        let store = VaultStore::open(dir.path()).unwrap();
+
+        let live = store
+            .create_note(Some("# Live Hub\n\nBody.".into()), Some("Research".into()), true)
+            .unwrap();
+        let priv_note = store
+            .create_note(Some("# Secret Diary\n\nTOP_SECRET".into()), Some("Private".into()), true)
+            .unwrap();
+        let toctou_note = store
+            .create_note(Some("# TOCTOU Flip\n\nSECRET_FLIP".into()), Some("Private".into()), true)
+            .unwrap();
+
+        let p_pend = store
+            .add_proposal(&live.id, "Radar", ProposalKind::Insight, "Pending item [ref:tag_pend]")
+            .unwrap();
+        let p_acc = store
+            .add_proposal(&live.id, "Radar", ProposalKind::Insight, "Accepted item [ref:tag_acc]")
+            .unwrap();
+        store.accept_proposal(&p_acc.id).unwrap();
+
+        let p_dis = store
+            .add_proposal(&live.id, "Radar", ProposalKind::Insight, "Dismissed item [ref:tag_dis]")
+            .unwrap();
+        store.dismiss_proposal(&p_dis.id).unwrap();
+
+        let p_exp = store
+            .add_proposal(&live.id, "Radar", ProposalKind::Insight, "Expired item [ref:tag_exp]")
+            .unwrap();
+        {
+            let conn = store.connect().unwrap();
+            let old = (Utc::now() - chrono::Duration::days(PROPOSAL_PENDING_TTL_DAYS + 3)).to_rfc3339();
+            conn.execute("UPDATE proposals SET created = ?1 WHERE id = ?2", params![old, p_exp.id])
+                .unwrap();
+        }
+        // Trigger expiration of p_exp via another proposal on live.
+        let p_evict_cand = store
+            .add_proposal(&live.id, "Radar", ProposalKind::Insight, "Evicted item [ref:tag_evict]")
+            .unwrap();
+        {
+            let conn = store.connect().unwrap();
+            let older = (Utc::now() - chrono::Duration::hours(3)).to_rfc3339();
+            conn.execute(
+                "UPDATE proposals SET created = ?1 WHERE id = ?2",
+                params![older, p_evict_cand.id],
+            )
+            .unwrap();
+        }
+        // Fill cap to evict p_evict_cand (keeping p_pend fresh).
+        for i in 0..MAX_PENDING_PROPOSALS_PER_NOTE {
+            store
+                .add_proposal(&live.id, "Radar", ProposalKind::Task, &format!("Cap filler {i}"))
+                .unwrap();
+        }
+        // Re-assert p_pend? No, p_pend might have been evicted if older than fillers! Let's add a fresh pending after cap.
+        let p_pend_fresh = store
+            .add_proposal(&live.id, "Radar", ProposalKind::Insight, "Fresh pending [ref:tag_pend_2]")
+            .unwrap();
+        let _ = p_pend;
+
+        // Attach proposals to priv_note and toctou_note while Live, then turn BOTH Private!
+        store
+            .add_proposal(&priv_note.id, "Radar", ProposalKind::Insight, "Secret [ref:tag_priv]")
+            .unwrap();
+        store
+            .update_note(
+                &priv_note.id,
+                UpdateNotePatch {
+                    live: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        store
+            .add_proposal(&toctou_note.id, "Radar", ProposalKind::Insight, "TOCTOU [ref:tag_toctou]")
+            .unwrap();
+        // Flip toctou_note to live: false directly on disk WITHOUT syncing SQLite!
+        let toctou_path = store.note_path(&toctou_note.id).unwrap();
+        let flipped_md = format!(
+            "---\nid: {}\nlive: false\npinned: false\ncreated: \"{}\"\nupdated: \"{}\"\n---\n\n# TOCTOU Flip\n\nSECRET_FLIP\n",
+            toctou_note.id, toctou_note.created, toctou_note.updated
+        );
+        fs::write(&toctou_path, flipped_md).unwrap();
+
+        // Snapshot DB header change counter + WAL bytes BEFORE read-only lookup.
+        let db_path = dir.path().join(INDEX_DB_NAME);
+        let wal_path = dir.path().join(format!("{INDEX_DB_NAME}-wal"));
+        let before_header = fs::read(&db_path).unwrap();
+        let before_change_counter = before_header[24..28].to_vec();
+        let before_wal = fs::read(&wal_path).unwrap_or_default();
+
+        let ro = VaultStore::open_readonly(dir.path());
+        let tags: Vec<String> = vec![
+            "tag_pend_2".into(),
+            "tag_acc".into(),
+            "tag_dis".into(),
+            "tag_exp".into(),
+            "tag_evict".into(),
+            "tag_priv".into(),
+            "tag_toctou".into(),
+            "tag_missing_404".into(),
+        ];
+        let map = ro.lookup_live_ref_tag_statuses(&tags).unwrap();
+
+        assert_eq!(map["tag_pend_2"].status, "pending");
+        assert_eq!(map["tag_pend_2"].proposal_id.as_deref(), Some(p_pend_fresh.id.as_str()));
+        assert!(map["tag_pend_2"].updated_at.is_some());
+
+        assert_eq!(map["tag_acc"].status, "accepted");
+        assert_eq!(map["tag_acc"].proposal_id.as_deref(), Some(p_acc.id.as_str()));
+        assert!(map["tag_acc"].updated_at.is_some());
+
+        assert_eq!(map["tag_dis"].status, "dismissed");
+        assert_eq!(map["tag_dis"].proposal_id.as_deref(), Some(p_dis.id.as_str()));
+        assert!(map["tag_dis"].updated_at.is_some());
+
+        assert_eq!(map["tag_exp"].status, "expired");
+        assert_eq!(map["tag_exp"].proposal_id.as_deref(), Some(p_exp.id.as_str()));
+        assert!(map["tag_exp"].updated_at.is_some());
+
+        assert_eq!(map["tag_evict"].status, "evicted");
+        assert_eq!(map["tag_evict"].proposal_id.as_deref(), Some(p_evict_cand.id.as_str()));
+        assert!(map["tag_evict"].updated_at.is_some());
+
+        // Wall-5 negative controls: Private note & disk-flipped TOCTOU Private note MUST match missing tag identically!
+        assert_eq!(map["tag_priv"], map["tag_missing_404"]);
+        assert_eq!(map["tag_toctou"], map["tag_missing_404"]);
+        assert_eq!(map["tag_missing_404"].status, "not_found");
+        assert!(map["tag_missing_404"].proposal_id.is_none());
+        assert!(map["tag_missing_404"].updated_at.is_none());
+
+        // Zero DB writes check
+        let after_header = fs::read(&db_path).unwrap();
+        let after_wal = fs::read(&wal_path).unwrap_or_default();
+        assert_eq!(
+            before_change_counter,
+            &after_header[24..28],
+            "read-only ref-tag status lookup must not advance SQLite change counter"
+        );
+        assert_eq!(
+            before_wal, after_wal,
+            "read-only ref-tag status lookup must not write to SQLite WAL"
         );
     }
 }

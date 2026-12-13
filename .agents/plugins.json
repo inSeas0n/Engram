@@ -1,0 +1,9 @@
+{
+  "exclude": [
+    "firebase",
+    "gemini-api",
+    "gokit",
+    "pykit",
+    "scientific-literature"
+  ]
+}

@@ -1,7 +1,10 @@
-use engram_core::{Note, Proposal, ProposalKind, ProposalStatus, VaultError, VaultStore};
+use engram_core::{sha256_hex, Note, Proposal, ProposalKind, ProposalStatus, VaultError, VaultStore};
+use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, BufRead, Write};
 use std::path::PathBuf;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 const SERVER_NAME: &str = "engram";
@@ -11,6 +14,32 @@ const MAX_SEARCH_LIMIT: usize = 50;
 const MAX_LIST_LIMIT: usize = 50;
 const MAX_PROPOSALS_IN_READ_BYTES: usize = 2_400;
 const MAX_ECHOED_QUERY_JSON_BYTES: usize = 512;
+const MCP_APP_RESOURCE_URI: &str = "ui://engram/whispers.html";
+const MCP_APP_MIME_TYPE: &str = "text/html;profile=mcp-app";
+const MCP_APP_HTML: &str = include_str!("../assets/whispers.html");
+const MAX_MCP_APP_HTML_BYTES: usize = 512 * 1024;
+const _: () = assert!(!MCP_APP_HTML.is_empty() && MCP_APP_HTML.len() <= MAX_MCP_APP_HTML_BYTES);
+const MAX_OPEN_PANE_BYTES: usize = 4_096;
+const MAX_APP_SNAPSHOT_BYTES: usize = 256 * 1024;
+const MAX_APP_NOTE_BODY_BYTES: usize = 64 * 1024;
+const MAX_APP_PROPOSALS_PER_LIST: usize = 50;
+const MAX_APP_TASKS_PER_LIST: usize = 60;
+const MAX_TASK_TEXT_BYTES: usize = 600;
+const WALL5_NOT_LIVE_ERR: &str = "Note not found or not Live.";
+
+fn mcp_app_ui_meta() -> Value {
+    json!({
+        "ui": {
+            "prefersBorder": false,
+            "csp": {
+                "connectDomains": [],
+                "resourceDomains": [],
+                "frameDomains": [],
+                "baseUriDomains": []
+            }
+        }
+    })
+}
 
 fn format_version_line() -> String {
     format!("{SERVER_NAME}-mcp {SERVER_VERSION}")
@@ -24,6 +53,16 @@ fn main() {
     }
 
     let vault_dir = parse_vault_dir_from_slice(&cli_args);
+    let is_cli = cli_args.iter().any(|a| a == "--cli");
+    if is_cli && is_cli_readonly_status(&cli_args) {
+        let ro_store = match vault_dir {
+            Some(path) => VaultStore::open_readonly(path),
+            None => VaultStore::open_default_readonly(),
+        };
+        let code = run_cli_mode(&ro_store, &cli_args);
+        std::process::exit(code);
+    }
+
     let store = match vault_dir {
         Some(path) => VaultStore::open(path),
         None => VaultStore::open_default(),
@@ -37,7 +76,7 @@ fn main() {
         }
     };
 
-    if cli_args.iter().any(|a| a == "--cli") {
+    if is_cli {
         let code = run_cli_mode(&store, &cli_args);
         std::process::exit(code);
     }
@@ -132,22 +171,23 @@ fn execute_cli_propose(
 
     if let Some(nid) = note_id.map(str::trim).filter(|s| !s.is_empty()) {
         return match store.add_proposal(nid, eff_author, kind, trimmed_content) {
+            Ok(proposal) if proposal.status == ProposalStatus::Dismissed => Ok(json!({
+                "queued": false,
+                "skipped": true,
+                "reason": "dismissed_cooldown_7d",
+                "note_id": nid,
+                "proposal": proposal
+            })),
             Ok(proposal) => Ok(json!({
                 "queued": true,
                 "skipped": false,
                 "note_id": nid,
                 "proposal": proposal
             })),
-            Err(VaultError::NoteNotLive(_)) => Ok(json!({
+            Err(VaultError::NoteNotLive(_)) | Err(VaultError::NoteNotFound(_)) => Ok(json!({
                 "queued": false,
                 "skipped": true,
-                "reason": "note_is_local_private",
-                "note_id": nid
-            })),
-            Err(VaultError::NoteNotFound(_)) => Ok(json!({
-                "queued": false,
-                "skipped": true,
-                "reason": "note_not_found",
+                "reason": "note_not_found_or_not_live",
                 "note_id": nid
             })),
             Err(e) => Err(format!("add_proposal failed: {e}")),
@@ -160,6 +200,15 @@ fn execute_cli_propose(
         .map_err(|e| format!("list_notes failed: {e}"))?;
     for candidate in live_notes {
         match store.add_proposal(&candidate.id, eff_author, kind, trimmed_content) {
+            Ok(proposal) if proposal.status == ProposalStatus::Dismissed => {
+                return Ok(json!({
+                    "queued": false,
+                    "skipped": true,
+                    "reason": "dismissed_cooldown_7d",
+                    "note_id": candidate.id,
+                    "proposal": proposal
+                }));
+            }
             Ok(proposal) => {
                 return Ok(json!({
                     "queued": true,
@@ -184,6 +233,47 @@ fn execute_cli_propose(
     }))
 }
 
+fn is_cli_readonly_status(args: &[String]) -> bool {
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "--cli" => {}
+            "--vault" | "--workspace" | "--note-id" | "--kind" | "--author" | "--content"
+            | "--ref-tags" | "--ref-tag" => {
+                i += 1;
+            }
+            _ if a.starts_with('-') => {}
+            other => return other.eq_ignore_ascii_case("status"),
+        }
+        i += 1;
+    }
+    false
+}
+
+fn push_ref_tags_csv(dest: &mut Vec<String>, raw: &str) {
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if !trimmed.is_empty() {
+            dest.push(trimmed.to_string());
+        }
+    }
+}
+
+/// Strictly read-only, Wall-5-safe CLI status lookup (`engram-mcp --cli status --ref-tags ...`).
+/// Maps each requested `ref_tag` -> `{status, proposal_id?, updated_at?}` strictly across
+/// currently Live notes, reporting identical `{"status":"not_found"}` for Private/non-Live
+/// notes and missing ref-tags while performing zero SQLite writes.
+fn execute_cli_status(store: &VaultStore, ref_tags: &[String]) -> Result<Value, String> {
+    let statuses = store
+        .lookup_live_ref_tag_statuses(ref_tags)
+        .map_err(|e| format!("lookup_live_ref_tag_statuses failed: {e}"))?;
+    Ok(json!({
+        "ok": true,
+        "statuses": statuses
+    }))
+}
+
 fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
     let mut subcmd = String::new();
     let mut workspace: Option<String> = None;
@@ -191,6 +281,7 @@ fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
     let mut kind = "insight".to_string();
     let mut author = "Connectome".to_string();
     let mut content = String::new();
+    let mut ref_tags: Vec<String> = Vec::new();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -246,6 +337,18 @@ fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
             _ if a.starts_with("--content=") => {
                 content = a.trim_start_matches("--content=").to_string();
             }
+            "--ref-tags" | "--ref-tag" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    push_ref_tags_csv(&mut ref_tags, v);
+                }
+            }
+            _ if a.starts_with("--ref-tags=") => {
+                push_ref_tags_csv(&mut ref_tags, a.trim_start_matches("--ref-tags="));
+            }
+            _ if a.starts_with("--ref-tag=") => {
+                push_ref_tags_csv(&mut ref_tags, a.trim_start_matches("--ref-tag="));
+            }
             other if !other.starts_with('-') && subcmd.is_empty() => {
                 subcmd = other.to_ascii_lowercase();
             }
@@ -266,6 +369,16 @@ fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
             println!("{}", serialize_compact(&info));
             0
         }
+        "status" => match execute_cli_status(store, &ref_tags) {
+            Ok(val) => {
+                println!("{}", serialize_compact(&val));
+                0
+            }
+            Err(err) => {
+                eprintln!("[engram-mcp --cli status] {err}");
+                1
+            }
+        },
         "propose" => match execute_cli_propose(
             store,
             workspace.as_deref(),
@@ -284,13 +397,13 @@ fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
             }
         },
         _ => {
-            eprintln!("Usage: engram-mcp [--version] | --cli doctor [--vault <dir>] | --cli propose [--vault <dir>] [--workspace <ws>] [--note-id <id>] [--kind insight|task|link|cleanup|title] [--author <name>] --content <text>");
+            eprintln!("Usage: engram-mcp [--version] | --cli doctor [--vault <dir>] | --cli status [--vault <dir>] --ref-tags <tag1,tag2,...> | --cli propose [--vault <dir>] [--workspace <ws>] [--note-id <id>] [--kind insight|task|link|cleanup|title] [--author <name>] --content <text>");
             2
         }
     }
 }
 
-fn extract_ribbon_tags(body: &str) -> String {
+fn extract_note_tags(body: &str, max_tags: usize) -> Vec<String> {
     let mut tags: Vec<String> = Vec::new();
     for tok in body.split_whitespace() {
         let cleaned = tok.trim_matches(|c: char| matches!(c, ',' | '.' | ';' | ':' | ')' | '(' | ']' | '['));
@@ -302,13 +415,18 @@ fn extract_ribbon_tags(body: &str) -> String {
                 let low = format!("#{}", rest.to_ascii_lowercase());
                 if !tags.contains(&low) {
                     tags.push(low);
-                    if tags.len() >= 4 {
+                    if tags.len() >= max_tags {
                         break;
                     }
                 }
             }
         }
     }
+    tags
+}
+
+fn extract_ribbon_tags(body: &str) -> String {
+    let tags = extract_note_tags(body, 4);
     if tags.is_empty() {
         "-".to_string()
     } else {
@@ -316,13 +434,222 @@ fn extract_ribbon_tags(body: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedMarkdownTask {
+    line_number: usize,
+    text: String,
+    hash: String,
+    stage: &'static str,
+    priority: Option<u8>,
+}
+
+fn parse_task_stage_and_priority(raw_text: &str) -> (&'static str, Option<u8>, String) {
+    let mut stage: &'static str = "untagged";
+    let mut priority: Option<u8> = None;
+    let mut core_tokens: Vec<String> = Vec::new();
+
+    for token in raw_text.split_whitespace() {
+        let trimmed_punct = token.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+        let low = trimmed_punct.to_ascii_lowercase();
+
+        if low == "#needle" {
+            if stage == "untagged" {
+                stage = "needle";
+            }
+            continue;
+        }
+        if low == "#implement" {
+            if stage == "untagged" {
+                stage = "implement";
+            }
+            continue;
+        }
+        if low == "#certify" {
+            if stage == "untagged" {
+                stage = "certify";
+            }
+            continue;
+        }
+        if low == "#p0" || low == "[p0]" {
+            priority = Some(priority.map_or(0, |cur| cur.min(0)));
+            continue;
+        }
+        if low == "#p1" || low == "[p1]" {
+            priority = Some(priority.map_or(1, |cur| cur.min(1)));
+            continue;
+        }
+        if low == "#p2" || low == "[p2]" {
+            priority = Some(priority.map_or(2, |cur| cur.min(2)));
+            continue;
+        }
+
+        // Also support compact bracket directives like [P0|needle] or [P1/implement]
+        if low.starts_with('[') && low.ends_with(']') && low.len() > 2 {
+            let inner = &low[1..low.len() - 1];
+            let parts: Vec<&str> = inner
+                .split(|c: char| c == '|' || c == '/' || c == ',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !parts.is_empty()
+                && parts
+                    .iter()
+                    .all(|p| matches!(*p, "p0" | "p1" | "p2" | "needle" | "implement" | "certify"))
+            {
+                for part in parts {
+                    match part {
+                        "p0" => priority = Some(priority.map_or(0, |cur| cur.min(0))),
+                        "p1" => priority = Some(priority.map_or(1, |cur| cur.min(1))),
+                        "p2" => priority = Some(priority.map_or(2, |cur| cur.min(2))),
+                        "needle" if stage == "untagged" => stage = "needle",
+                        "implement" if stage == "untagged" => stage = "implement",
+                        "certify" if stage == "untagged" => stage = "certify",
+                        _ => {}
+                    }
+                }
+                continue;
+            }
+        }
+
+        core_tokens.push(token.to_ascii_lowercase());
+    }
+
+    let canonical = if core_tokens.is_empty() {
+        raw_text
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_ascii_lowercase()
+    } else {
+        core_tokens.join(" ")
+    };
+    let full_hex = sha256_hex(canonical.as_bytes());
+    let short_hash = full_hex[..8.min(full_hex.len())].to_string();
+    (stage, priority, short_hash)
+}
+
+fn extract_open_markdown_tasks(body: &str) -> Vec<ParsedMarkdownTask> {
+    let mut out = Vec::new();
+    let mut in_fence = false;
+    for (idx, line) in body.lines().enumerate() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        let rest = trimmed
+            .strip_prefix("- [ ] ")
+            .or_else(|| trimmed.strip_prefix("* [ ] "));
+        if let Some(raw) = rest {
+            let clean = raw.trim();
+            if clean.is_empty() {
+                continue;
+            }
+            let (stage, priority, hash) = parse_task_stage_and_priority(clean);
+            let cut = snap_utf8_floor(clean, MAX_TASK_TEXT_BYTES);
+            let text = if cut < clean.len() {
+                format!("{}…", &clean[..cut])
+            } else {
+                clean.to_string()
+            };
+            out.push(ParsedMarkdownTask {
+                line_number: idx + 1,
+                text,
+                hash,
+                stage,
+                priority,
+            });
+        }
+    }
+    out
+}
+
 fn count_open_markdown_tasks(body: &str) -> usize {
-    body.lines()
-        .filter(|line| {
-            let t = line.trim_start();
-            t.starts_with("- [ ] ") || t.starts_with("* [ ] ")
-        })
-        .count()
+    extract_open_markdown_tasks(body).len()
+}
+
+fn contains_hash_marker(haystack_lower: &str, prefix: &str, hash: &str) -> bool {
+    let needle = format!("{prefix}{hash}");
+    let mut start = 0;
+    while let Some(pos) = haystack_lower[start..].find(&needle) {
+        let abs = start + pos;
+        let after = abs + needle.len();
+        let boundary_ok = haystack_lower[after..]
+            .chars()
+            .next()
+            .map_or(true, |c| !c.is_ascii_hexdigit());
+        if boundary_ok {
+            return true;
+        }
+        start = abs + needle.len();
+    }
+    false
+}
+
+fn proposal_status_rank(status: ProposalStatus) -> u8 {
+    match status {
+        ProposalStatus::Pending => 3,
+        ProposalStatus::Accepted => 2,
+        ProposalStatus::Dismissed => 1,
+    }
+}
+
+fn proposal_status_str(status: ProposalStatus) -> &'static str {
+    match status {
+        ProposalStatus::Pending => "pending",
+        ProposalStatus::Accepted => "accepted",
+        ProposalStatus::Dismissed => "dismissed",
+    }
+}
+
+fn match_task_proposals(
+    hash: &str,
+    proposals: &[Proposal],
+) -> (Option<(&'static str, String)>, Option<(&'static str, String)>) {
+    let mut best_needle: Option<(u8, &str, &'static str, String)> = None;
+    let mut best_run: Option<(u8, &str, &'static str, String)> = None;
+
+    for p in proposals {
+        let hay = format!("{} {}", p.source, p.content).to_ascii_lowercase();
+        let rank = proposal_status_rank(p.status);
+        let st = proposal_status_str(p.status);
+
+        if contains_hash_marker(&hay, "needle:", hash) {
+            let replace = match &best_needle {
+                None => true,
+                Some((r, created, _, _)) => (rank, p.created.as_str()) > (*r, *created),
+            };
+            if replace {
+                best_needle = Some((rank, p.created.as_str(), st, p.id.clone()));
+            }
+        }
+        if contains_hash_marker(&hay, "run:", hash) {
+            let replace = match &best_run {
+                None => true,
+                Some((r, created, _, _)) => (rank, p.created.as_str()) > (*r, *created),
+            };
+            if replace {
+                best_run = Some((rank, p.created.as_str(), st, p.id.clone()));
+            }
+        }
+    }
+
+    (
+        best_needle.map(|(_, _, st, id)| (st, id)),
+        best_run.map(|(_, _, st, id)| (st, id)),
+    )
+}
+
+fn stage_sort_rank(stage: &str) -> u8 {
+    match stage {
+        "implement" => 0,
+        "certify" => 1,
+        "needle" => 2,
+        _ => 3,
+    }
 }
 
 fn sanitize_ribbon_cell(raw: &str, max_chars: usize) -> String {
@@ -606,6 +933,92 @@ fn handle_tools_list() -> Value {
                     "idempotentHint": true,
                     "openWorldHint": false
                 }
+            },
+            {
+                "name": "engram_open_pane",
+                "title": "Engram Live",
+                "description": "Open the read-only Engram Live side-pane MCP App to inspect currently Live notes and pending margin whispers (Absolute Wall 5: zero note-body mutations; private Local notes excluded). All arguments are optional.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "note_id": {
+                            "type": "string",
+                            "description": "Optional Live note ID to focus when opening the pane."
+                        },
+                        "workspace": {
+                            "type": "string",
+                            "description": "Optional workspace filter."
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "Optional FTS5 search query filter."
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
+                "_meta": {
+                    "ui": {
+                        "resourceUri": MCP_APP_RESOURCE_URI
+                    },
+                    "com.google.antigravity/ui": {
+                        "entrypoints": [
+                            {
+                                "type": "aux_pane",
+                                "title": "Engram Live",
+                                "hideFloatingComposer": true
+                            },
+                            {
+                                "type": "global",
+                                "title": "Engram Live"
+                            }
+                        ]
+                    }
+                }
+            },
+            {
+                "name": "engram_app_snapshot",
+                "title": "Engram Live Snapshot",
+                "description": "App-only read-only hydration snapshot of currently Live Engram notes, selected Live note Markdown body, and margin proposals. Strictly enforces Wall 5 (Live-only, zero note-body mutations).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "note_id": {
+                            "type": "string",
+                            "description": "Optional Live note ID to inspect in full."
+                        },
+                        "workspace": {
+                            "type": "string",
+                            "description": "Optional workspace filter."
+                        },
+                        "query": {
+                            "type": "string",
+                            "description": "Optional FTS5 search query across Live notes."
+                        },
+                        "proposal_status": {
+                            "type": "string",
+                            "enum": ["pending", "accepted", "dismissed", "all"],
+                            "description": "Proposal status filter for selected note (default: pending)."
+                        }
+                    },
+                    "additionalProperties": false
+                },
+                "annotations": {
+                    "readOnlyHint": true,
+                    "destructiveHint": false,
+                    "idempotentHint": true,
+                    "openWorldHint": false
+                },
+                "_meta": {
+                    "ui": {
+                        "visibility": ["app"]
+                    }
+                }
             }
         ]
     })
@@ -620,6 +1033,13 @@ fn handle_tools_call(store: &VaultStore, params: &Value) -> Result<Value, (i64, 
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+
+    if name == "engram_open_pane" {
+        return handle_open_pane(store, &args);
+    }
+    if name == "engram_app_snapshot" {
+        return handle_app_snapshot(store, &args);
+    }
 
     let text = match name {
         "engram_list_live" => {
@@ -677,15 +1097,14 @@ fn handle_tools_call(store: &VaultStore, params: &Value) -> Result<Value, (i64, 
                 .and_then(Value::as_u64)
                 .map(|v| (v as usize).clamp(256, 8_000));
 
-            let note = store
-                .get_note(note_id)
-                .map_err(|e| (-32000, e.to_string()))?;
-            // Wall 5 hard privacy: strictly require active Live status with zero bypass flags.
-            if !note.is_live_now() {
-                return Ok(tool_error(
-                    "Note is marked Local (private). Only Live notes can be read over MCP.",
-                ));
-            }
+            // Wall 5 hard privacy: strictly require active Live status with zero existence oracle.
+            let note = match store.get_note(note_id) {
+                Ok(n) if n.is_live_now() => n,
+                Ok(_) | Err(VaultError::NoteNotFound(_)) | Err(VaultError::NoteNotLive(_)) => {
+                    return Ok(tool_error(WALL5_NOT_LIVE_ERR));
+                }
+                Err(e) => return Err((-32000, e.to_string())),
+            };
             let proposals = store
                 .list_proposals(&note.id, Some(ProposalStatus::Pending))
                 .map_err(|e| (-32000, e.to_string()))?;
@@ -727,10 +1146,8 @@ fn handle_tools_call(store: &VaultStore, params: &Value) -> Result<Value, (i64, 
 
             let proposal = match store.add_proposal(note_id, source, kind, content) {
                 Ok(p) => p,
-                Err(VaultError::NoteNotLive(_)) => {
-                    return Ok(tool_error(
-                        "Target note is marked Local (private). Only Live notes accept agent proposals.",
-                    ));
+                Err(VaultError::NoteNotLive(_)) | Err(VaultError::NoteNotFound(_)) => {
+                    return Ok(tool_error(WALL5_NOT_LIVE_ERR));
                 }
                 Err(VaultError::InvalidProposal(msg)) => return Ok(tool_error(&msg)),
                 Err(err) => return Err((-32000, err.to_string())),
@@ -769,15 +1186,14 @@ fn handle_tools_call(store: &VaultStore, params: &Value) -> Result<Value, (i64, 
                 .unwrap_or(MAX_LIST_LIMIT as u64) as usize)
                 .clamp(1, MAX_LIST_LIMIT);
 
-            // Wall 5 hard privacy: verify target note is currently Live before exposing its proposals.
-            let note = store
-                .get_note(note_id)
-                .map_err(|e| (-32000, e.to_string()))?;
-            if !note.is_live_now() {
-                return Ok(tool_error(
-                    "Target note is marked Local (private). Only Live notes expose proposals over MCP.",
-                ));
-            }
+            // Wall 5 hard privacy: verify target note is currently Live with zero existence oracle.
+            let _note = match store.get_note(note_id) {
+                Ok(n) if n.is_live_now() => n,
+                Ok(_) | Err(VaultError::NoteNotFound(_)) | Err(VaultError::NoteNotLive(_)) => {
+                    return Ok(tool_error(WALL5_NOT_LIVE_ERR));
+                }
+                Err(e) => return Err((-32000, e.to_string())),
+            };
 
             let proposals = store
                 .list_proposals(note_id, status)
@@ -817,6 +1233,655 @@ fn tool_error(msg: &str) -> Value {
     })
 }
 
+fn opt_trimmed_str<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+fn unix_now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn handle_open_pane(store: &VaultStore, args: &Value) -> Result<Value, (i64, String)> {
+    let req_note_id = opt_trimmed_str(args, "note_id");
+    let workspace = opt_trimmed_str(args, "workspace");
+    let query = opt_trimmed_str(args, "query");
+
+    let resolved_note_id = if let Some(nid) = req_note_id {
+        match store.get_note(nid) {
+            Ok(note) if note.is_live_now() => Some(note.id),
+            Ok(_) | Err(VaultError::NoteNotFound(_)) | Err(VaultError::NoteNotLive(_)) => {
+                return Ok(tool_error(WALL5_NOT_LIVE_ERR));
+            }
+            Err(e) => return Err((-32000, e.to_string())),
+        }
+    } else {
+        None
+    };
+
+    let live_notes = store
+        .list_live_full_notes(workspace)
+        .map_err(|e| (-32000, e.to_string()))?;
+    let live_count = live_notes.len();
+    let pending_count: usize = live_notes.iter().map(|n| n.pending_proposals).sum();
+    let open_task_count: usize = live_notes
+        .iter()
+        .map(|n| count_open_markdown_tasks(&n.body))
+        .sum();
+
+    let safe_ws = workspace.map(|w| cap_string_to_json_budget(w, 256).0);
+    let safe_query = query.map(|q| cap_string_to_json_budget(q, 256).0);
+
+    let structured = json!({
+        "selectedNoteId": resolved_note_id,
+        "workspace": safe_ws,
+        "query": safe_query,
+        "liveCount": live_count,
+        "pendingProposalCount": pending_count,
+        "openTaskCount": open_task_count
+    });
+    let summary = format!(
+        "Opened Engram Live pane (live_notes={live_count}, pending_whispers={pending_count}, open_tasks={open_task_count}, read_only_wall5=true)."
+    );
+    let summary_capped = &summary[..snap_utf8_floor(&summary, MAX_OPEN_PANE_BYTES)];
+
+    debug_assert!(summary_capped.len() <= MAX_OPEN_PANE_BYTES);
+    debug_assert!(serialize_compact(&structured).len() <= MAX_OPEN_PANE_BYTES);
+
+    Ok(json!({
+        "content": [
+            {
+                "type": "text",
+                "text": summary_capped
+            }
+        ],
+        "structuredContent": structured,
+        "isError": false
+    }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotNoteSummary {
+    id: String,
+    title: String,
+    workspace: Option<String>,
+    pinned: bool,
+    live: bool,
+    live_until: Option<String>,
+    updated: String,
+    preview: String,
+    pending_proposals: usize,
+    tags: Vec<String>,
+    open_tasks: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotSelectedNote<'a> {
+    id: &'a str,
+    title: &'a str,
+    workspace: Option<&'a str>,
+    pinned: bool,
+    live: bool,
+    live_until: Option<&'a str>,
+    updated: &'a str,
+    file_path: &'a str,
+    pending_proposals: usize,
+    body: &'a str,
+    body_truncated: bool,
+    total_body_bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotProposal {
+    id: String,
+    note_id: String,
+    source: String,
+    kind: ProposalKind,
+    content: String,
+    status: ProposalStatus,
+    created: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    note_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SnapshotTask {
+    hash: String,
+    note_id: String,
+    note_title: String,
+    workspace: Option<String>,
+    note_pinned: bool,
+    line_number: usize,
+    text: String,
+    stage: &'static str,
+    priority: Option<u8>,
+    needle_status: Option<&'static str>,
+    needle_proposal_id: Option<String>,
+    run_status: Option<&'static str>,
+    run_proposal_id: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EngramAppSnapshot<'a> {
+    generated_at: &'a str,
+    live_count: usize,
+    total_pending_proposals: usize,
+    total_open_tasks: usize,
+    workspaces: &'a [String],
+    notes: &'a [SnapshotNoteSummary],
+    notes_truncated: bool,
+    selected_note: Option<SnapshotSelectedNote<'a>>,
+    selected_note_tasks: &'a [SnapshotTask],
+    proposals: &'a [SnapshotProposal],
+    proposals_truncated: bool,
+    all_pending_proposals: &'a [SnapshotProposal],
+    all_pending_truncated: bool,
+    all_open_tasks: &'a [SnapshotTask],
+    all_open_tasks_truncated: bool,
+    wall5_read_only: bool,
+}
+
+fn proposal_to_snapshot_struct(
+    p: &Proposal,
+    note_title: Option<&str>,
+    workspace: Option<&str>,
+) -> SnapshotProposal {
+    SnapshotProposal {
+        id: p.id.clone(),
+        note_id: p.note_id.clone(),
+        source: p.source.clone(),
+        kind: p.kind,
+        content: p.content.clone(),
+        status: p.status,
+        created: p.created.clone(),
+        note_title: note_title.map(str::to_string),
+        workspace: workspace.map(str::to_string),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_app_snapshot<'a>(
+    generated_at: &'a str,
+    live_count: usize,
+    total_pending_proposals: usize,
+    total_open_tasks: usize,
+    workspaces: &'a [String],
+    selected_note_ref: Option<&'a Note>,
+    body_cap: usize,
+    notes_slice: &'a [SnapshotNoteSummary],
+    notes_trunc: bool,
+    sel_props: &'a [SnapshotProposal],
+    sel_trunc: bool,
+    sel_tasks: &'a [SnapshotTask],
+    all_props: &'a [SnapshotProposal],
+    all_trunc: bool,
+    all_tasks: &'a [SnapshotTask],
+    tasks_trunc: bool,
+) -> EngramAppSnapshot<'a> {
+    let selected_val = selected_note_ref.map(|sel| {
+        let cut = snap_utf8_floor(&sel.body, body_cap);
+        let truncated = cut < sel.body.len();
+        SnapshotSelectedNote {
+            id: &sel.id,
+            title: &sel.title,
+            workspace: sel.workspace.as_deref(),
+            pinned: sel.pinned,
+            live: sel.live,
+            live_until: sel.live_until.as_deref(),
+            updated: &sel.updated,
+            file_path: &sel.file_path,
+            pending_proposals: sel.pending_proposals,
+            body: &sel.body[..cut],
+            body_truncated: truncated,
+            total_body_bytes: sel.body.len(),
+        }
+    });
+    EngramAppSnapshot {
+        generated_at,
+        live_count,
+        total_pending_proposals,
+        total_open_tasks,
+        workspaces,
+        notes: notes_slice,
+        notes_truncated: notes_trunc,
+        selected_note: selected_val,
+        selected_note_tasks: sel_tasks,
+        proposals: sel_props,
+        proposals_truncated: sel_trunc,
+        all_pending_proposals: all_props,
+        all_pending_truncated: all_trunc,
+        all_open_tasks: all_tasks,
+        all_open_tasks_truncated: tasks_trunc,
+        wall5_read_only: true,
+    }
+}
+
+fn handle_app_snapshot(store: &VaultStore, args: &Value) -> Result<Value, (i64, String)> {
+    let req_note_id = opt_trimmed_str(args, "note_id");
+    let workspace = opt_trimmed_str(args, "workspace");
+    let query = opt_trimmed_str(args, "query");
+
+    let proposal_status_filter: Option<ProposalStatus> = match args.get("proposal_status") {
+        None | Some(Value::Null) => Some(ProposalStatus::Pending),
+        Some(Value::String(raw)) => {
+            if raw.trim().eq_ignore_ascii_case("all") {
+                None
+            } else {
+                Some(ProposalStatus::parse_strict(raw).ok_or_else(|| {
+                    (
+                        -32602,
+                        format!(
+                            "Invalid argument 'proposal_status': '{raw}'. Expected one of: pending, accepted, dismissed, all."
+                        ),
+                    )
+                })?)
+            }
+        }
+        Some(_) => {
+            return Err((
+                -32602,
+                "Invalid argument 'proposal_status': expected string (pending, accepted, dismissed, all)."
+                    .to_string(),
+            ));
+        }
+    };
+
+    // Single SQLite connection + single disk stat-sync + single joined proposal query.
+    let snap = match store.load_live_snapshot(req_note_id, workspace, query, MAX_LIST_LIMIT) {
+        Ok(s) => s,
+        Err(VaultError::NoteNotLive(_)) | Err(VaultError::NoteNotFound(_)) => {
+            return Ok(tool_error(WALL5_NOT_LIVE_ERR));
+        }
+        Err(e) => return Err((-32000, e.to_string())),
+    };
+
+    let live_full_by_id: HashMap<&str, (&Note, &str)> = snap
+        .live_notes
+        .iter()
+        .map(|(n, prev)| (n.id.as_str(), (n, prev.as_str())))
+        .collect();
+
+    let mut workspace_set: BTreeSet<String> = BTreeSet::new();
+    let mut all_pending_raw: Vec<(Proposal, String, Option<String>)> = Vec::new();
+    let mut all_tasks_raw: Vec<(u8, bool, u8, String, String, usize, SnapshotTask)> = Vec::new();
+
+    for (note, _) in &snap.live_notes {
+        if let Some(ws) = note.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            workspace_set.insert(ws.to_string());
+        }
+        let all_note_props = snap
+            .proposals_by_note
+            .get(&note.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        for prop in all_note_props
+            .iter()
+            .filter(|p| p.status == ProposalStatus::Pending)
+        {
+            all_pending_raw.push((prop.clone(), note.title.clone(), note.workspace.clone()));
+        }
+        let parsed_tasks = extract_open_markdown_tasks(&note.body);
+        for task in parsed_tasks {
+            let (needle_match, run_match) = match_task_proposals(&task.hash, all_note_props);
+            let task_struct = SnapshotTask {
+                hash: task.hash,
+                note_id: note.id.clone(),
+                note_title: note.title.clone(),
+                workspace: note.workspace.clone(),
+                note_pinned: note.pinned,
+                line_number: task.line_number,
+                text: task.text,
+                stage: task.stage,
+                priority: task.priority,
+                needle_status: needle_match.as_ref().map(|(st, _)| *st),
+                needle_proposal_id: needle_match.as_ref().map(|(_, id)| id.clone()),
+                run_status: run_match.as_ref().map(|(st, _)| *st),
+                run_proposal_id: run_match.as_ref().map(|(_, id)| id.clone()),
+            };
+            let prio_rank = task.priority.unwrap_or(3);
+            let st_rank = stage_sort_rank(task.stage);
+            all_tasks_raw.push((
+                prio_rank,
+                note.pinned,
+                st_rank,
+                note.updated.clone(),
+                note.id.clone(),
+                task.line_number,
+                task_struct,
+            ));
+        }
+    }
+
+    let live_count = snap.live_notes.len();
+    let total_pending_proposals = all_pending_raw.len();
+    let total_open_tasks = all_tasks_raw.len();
+
+    all_pending_raw.sort_by(|a, b| b.0.created.cmp(&a.0.created).then_with(|| b.0.id.cmp(&a.0.id)));
+    let mut all_pending_truncated = all_pending_raw.len() > MAX_APP_PROPOSALS_PER_LIST;
+    all_pending_raw.truncate(MAX_APP_PROPOSALS_PER_LIST);
+    let mut all_pending_vals: Vec<SnapshotProposal> = all_pending_raw
+        .iter()
+        .map(|(p, title, ws)| proposal_to_snapshot_struct(p, Some(title.as_str()), ws.as_deref()))
+        .collect();
+
+    all_tasks_raw.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.cmp(&a.1))
+            .then_with(|| a.2.cmp(&b.2))
+            .then_with(|| b.3.cmp(&a.3))
+            .then_with(|| a.4.cmp(&b.4))
+            .then_with(|| a.5.cmp(&b.5))
+    });
+    let mut all_tasks_truncated = all_tasks_raw.len() > MAX_APP_TASKS_PER_LIST;
+    all_tasks_raw.truncate(MAX_APP_TASKS_PER_LIST);
+    let mut all_tasks_vals: Vec<SnapshotTask> = all_tasks_raw.into_iter().map(|t| t.6).collect();
+
+    let mut filtered_notes: Vec<SnapshotNoteSummary> = Vec::new();
+    let mut first_filtered_id: Option<String> = None;
+    let mut notes_truncated = false;
+
+    if let Some(hits) = snap.search_hits {
+        for hit in hits {
+            if let Some((full, _)) = live_full_by_id.get(hit.id.as_str()) {
+                if first_filtered_id.is_none() {
+                    first_filtered_id = Some(hit.id.clone());
+                }
+                filtered_notes.push(SnapshotNoteSummary {
+                    id: hit.id,
+                    title: hit.title,
+                    workspace: hit.workspace,
+                    pinned: hit.pinned,
+                    live: hit.live,
+                    live_until: hit.live_until,
+                    updated: hit.updated,
+                    preview: hit.preview,
+                    pending_proposals: hit.pending_proposals,
+                    tags: extract_note_tags(&full.body, 6),
+                    open_tasks: count_open_markdown_tasks(&full.body),
+                });
+            }
+        }
+    } else {
+        let mut matched_count = 0usize;
+        for (note, preview) in snap.live_notes.iter().filter(|(n, _)| match workspace {
+            Some(ws) => n
+                .workspace
+                .as_deref()
+                .is_some_and(|w| w.eq_ignore_ascii_case(ws)),
+            None => true,
+        }) {
+            matched_count += 1;
+            if filtered_notes.len() >= MAX_LIST_LIMIT {
+                notes_truncated = true;
+                continue;
+            }
+            if first_filtered_id.is_none() {
+                first_filtered_id = Some(note.id.clone());
+            }
+            filtered_notes.push(SnapshotNoteSummary {
+                id: note.id.clone(),
+                title: note.title.clone(),
+                workspace: note.workspace.clone(),
+                pinned: note.pinned,
+                live: note.live,
+                live_until: note.live_until.clone(),
+                updated: note.updated.clone(),
+                preview: preview.clone(),
+                pending_proposals: note.pending_proposals,
+                tags: extract_note_tags(&note.body, 6),
+                open_tasks: count_open_markdown_tasks(&note.body),
+            });
+        }
+        let _ = matched_count;
+    }
+
+    let selected_note_ref: Option<Note> = if let Some(n) = snap.explicit_note {
+        Some(n)
+    } else if let Some(fid) = first_filtered_id.as_deref() {
+        live_full_by_id.get(fid).map(|(n, _)| (*n).clone())
+    } else {
+        None
+    };
+
+    let mut selected_proposals_vals: Vec<SnapshotProposal> = Vec::new();
+    let mut selected_tasks_vals: Vec<SnapshotTask> = Vec::new();
+    let mut proposals_truncated = false;
+    let mut selected_body_limit = MAX_APP_NOTE_BODY_BYTES;
+
+    if let Some(sel) = selected_note_ref.as_ref() {
+        let cached_props = snap
+            .proposals_by_note
+            .get(&sel.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut props: Vec<Proposal> = match proposal_status_filter {
+            Some(st) => cached_props
+                .iter()
+                .filter(|p| p.status == st)
+                .cloned()
+                .collect(),
+            None => cached_props.to_vec(),
+        };
+        props.sort_by(|a, b| b.created.cmp(&a.created).then_with(|| b.id.cmp(&a.id)));
+        if props.len() > MAX_APP_PROPOSALS_PER_LIST {
+            proposals_truncated = true;
+            props.truncate(MAX_APP_PROPOSALS_PER_LIST);
+        }
+        selected_proposals_vals = props
+            .iter()
+            .map(|p| proposal_to_snapshot_struct(p, Some(&sel.title), sel.workspace.as_deref()))
+            .collect();
+
+        for task in extract_open_markdown_tasks(&sel.body)
+            .into_iter()
+            .take(MAX_APP_TASKS_PER_LIST)
+        {
+            let (needle_match, run_match) = match_task_proposals(&task.hash, cached_props);
+            selected_tasks_vals.push(SnapshotTask {
+                hash: task.hash,
+                note_id: sel.id.clone(),
+                note_title: sel.title.clone(),
+                workspace: sel.workspace.clone(),
+                note_pinned: sel.pinned,
+                line_number: task.line_number,
+                text: task.text,
+                stage: task.stage,
+                priority: task.priority,
+                needle_status: needle_match.as_ref().map(|(st, _)| *st),
+                needle_proposal_id: needle_match.as_ref().map(|(_, id)| id.clone()),
+                run_status: run_match.as_ref().map(|(st, _)| *st),
+                run_proposal_id: run_match.as_ref().map(|(_, id)| id.clone()),
+            });
+        }
+    }
+
+    let workspaces_vec: Vec<String> = workspace_set.into_iter().collect();
+    let generated_at = unix_now_ms().to_string();
+
+    let measure_snapshot = |body_cap: usize,
+                            notes_slice: &[SnapshotNoteSummary],
+                            notes_trunc: bool,
+                            sel_props: &[SnapshotProposal],
+                            sel_trunc: bool,
+                            sel_tasks: &[SnapshotTask],
+                            all_props: &[SnapshotProposal],
+                            all_trunc: bool,
+                            all_tasks: &[SnapshotTask],
+                            tasks_trunc: bool|
+     -> usize {
+        let s = build_app_snapshot(
+            &generated_at,
+            live_count,
+            total_pending_proposals,
+            total_open_tasks,
+            &workspaces_vec,
+            selected_note_ref.as_ref(),
+            body_cap,
+            notes_slice,
+            notes_trunc,
+            sel_props,
+            sel_trunc,
+            sel_tasks,
+            all_props,
+            all_trunc,
+            all_tasks,
+            tasks_trunc,
+        );
+        serde_json::to_string(&s).map(|j| j.len()).unwrap_or(usize::MAX)
+    };
+
+    // Deterministically enforce <= 256 KiB structuredContent ceiling across ALL lists including `notes`.
+    while measure_snapshot(
+        selected_body_limit,
+        &filtered_notes,
+        notes_truncated,
+        &selected_proposals_vals,
+        proposals_truncated,
+        &selected_tasks_vals,
+        &all_pending_vals,
+        all_pending_truncated,
+        &all_tasks_vals,
+        all_tasks_truncated,
+    ) > MAX_APP_SNAPSHOT_BYTES
+        && selected_body_limit > 0
+    {
+        selected_body_limit /= 2;
+    }
+    while measure_snapshot(
+        selected_body_limit,
+        &filtered_notes,
+        notes_truncated,
+        &selected_proposals_vals,
+        proposals_truncated,
+        &selected_tasks_vals,
+        &all_pending_vals,
+        all_pending_truncated,
+        &all_tasks_vals,
+        all_tasks_truncated,
+    ) > MAX_APP_SNAPSHOT_BYTES
+        && !all_pending_vals.is_empty()
+    {
+        all_pending_vals.pop();
+        all_pending_truncated = true;
+    }
+    while measure_snapshot(
+        selected_body_limit,
+        &filtered_notes,
+        notes_truncated,
+        &selected_proposals_vals,
+        proposals_truncated,
+        &selected_tasks_vals,
+        &all_pending_vals,
+        all_pending_truncated,
+        &all_tasks_vals,
+        all_tasks_truncated,
+    ) > MAX_APP_SNAPSHOT_BYTES
+        && !all_tasks_vals.is_empty()
+    {
+        all_tasks_vals.pop();
+        all_tasks_truncated = true;
+    }
+    while measure_snapshot(
+        selected_body_limit,
+        &filtered_notes,
+        notes_truncated,
+        &selected_proposals_vals,
+        proposals_truncated,
+        &selected_tasks_vals,
+        &all_pending_vals,
+        all_pending_truncated,
+        &all_tasks_vals,
+        all_tasks_truncated,
+    ) > MAX_APP_SNAPSHOT_BYTES
+        && !selected_tasks_vals.is_empty()
+    {
+        selected_tasks_vals.pop();
+    }
+    while measure_snapshot(
+        selected_body_limit,
+        &filtered_notes,
+        notes_truncated,
+        &selected_proposals_vals,
+        proposals_truncated,
+        &selected_tasks_vals,
+        &all_pending_vals,
+        all_pending_truncated,
+        &all_tasks_vals,
+        all_tasks_truncated,
+    ) > MAX_APP_SNAPSHOT_BYTES
+        && !selected_proposals_vals.is_empty()
+    {
+        selected_proposals_vals.pop();
+        proposals_truncated = true;
+    }
+    while measure_snapshot(
+        selected_body_limit,
+        &filtered_notes,
+        notes_truncated,
+        &selected_proposals_vals,
+        proposals_truncated,
+        &selected_tasks_vals,
+        &all_pending_vals,
+        all_pending_truncated,
+        &all_tasks_vals,
+        all_tasks_truncated,
+    ) > MAX_APP_SNAPSHOT_BYTES
+        && !filtered_notes.is_empty()
+    {
+        filtered_notes.pop();
+        notes_truncated = true;
+    }
+
+    let final_snapshot = build_app_snapshot(
+        &generated_at,
+        live_count,
+        total_pending_proposals,
+        total_open_tasks,
+        &workspaces_vec,
+        selected_note_ref.as_ref(),
+        selected_body_limit,
+        &filtered_notes,
+        notes_truncated,
+        &selected_proposals_vals,
+        proposals_truncated,
+        &selected_tasks_vals,
+        &all_pending_vals,
+        all_pending_truncated,
+        &all_tasks_vals,
+        all_tasks_truncated,
+    );
+    let structured =
+        serde_json::to_value(&final_snapshot).map_err(|e| (-32000, e.to_string()))?;
+
+    let summary = format!(
+        "Engram Live snapshot: {} live notes, {} pending whispers, {} open tasks.",
+        live_count, total_pending_proposals, total_open_tasks
+    );
+
+    Ok(json!({
+        "content": [
+            {
+                "type": "text",
+                "text": summary
+            }
+        ],
+        "structuredContent": structured,
+        "isError": false
+    }))
+}
+
 fn handle_resources_list(store: &VaultStore, params: &Value) -> Result<Value, (i64, String)> {
     let live_notes = store
         .list_notes(None, true)
@@ -828,7 +1893,7 @@ fn handle_resources_list(store: &VaultStore, params: &Value) -> Result<Value, (i
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(0);
 
-    let mut all_resources = Vec::with_capacity(live_notes.len() + 2);
+    let mut all_resources = Vec::with_capacity(live_notes.len() + 3);
     all_resources.push(json!({
         "uri": "engram://active",
         "name": "Active Live Notes",
@@ -840,6 +1905,13 @@ fn handle_resources_list(store: &VaultStore, params: &Value) -> Result<Value, (i
         "name": "Active Live Notes Ribbon (L0)",
         "description": "Compact L0 header ribbon (~110 B/note: id | title | workspace | tags | open_tasks | pending_whispers) across Live Engram notes.",
         "mimeType": "text/markdown"
+    }));
+    all_resources.push(json!({
+        "uri": MCP_APP_RESOURCE_URI,
+        "name": "Engram Live App",
+        "description": "Read-only interactive MCP App view for Live Engram notes and pending margin whispers (Absolute Wall 5).",
+        "mimeType": MCP_APP_MIME_TYPE,
+        "_meta": mcp_app_ui_meta()
     }));
 
     for note in live_notes {
@@ -945,6 +2017,17 @@ fn handle_resources_read(store: &VaultStore, params: &Value) -> Result<Value, (i
 
     let (base_uri, offset) = parse_uri_with_offset(uri);
 
+    if base_uri == MCP_APP_RESOURCE_URI {
+        return Ok(json!({
+            "contents": [{
+                "uri": MCP_APP_RESOURCE_URI,
+                "mimeType": MCP_APP_MIME_TYPE,
+                "text": MCP_APP_HTML,
+                "_meta": mcp_app_ui_meta()
+            }]
+        }));
+    }
+
     if base_uri == "engram://ribbon" {
         let notes = store
             .list_live_full_notes(None)
@@ -993,12 +2076,13 @@ fn handle_resources_read(store: &VaultStore, params: &Value) -> Result<Value, (i
     }
 
     if let Some(note_id) = base_uri.strip_prefix("engram://note/") {
-        let note = store
-            .get_note(note_id)
-            .map_err(|e| (-32000, e.to_string()))?;
-        if !note.is_live_now() {
-            return Err((-32001, "Requested note is marked Local (private).".to_string()));
-        }
+        let note = match store.get_note(note_id) {
+            Ok(n) if n.is_live_now() => n,
+            Ok(_) | Err(VaultError::NoteNotFound(_)) | Err(VaultError::NoteNotLive(_)) => {
+                return Err((-32001, WALL5_NOT_LIVE_ERR.to_string()));
+            }
+            Err(e) => return Err((-32000, e.to_string())),
+        };
         let capped = cap_markdown_resource(base_uri, &note.body, offset);
         return Ok(json!({
             "contents": [{
@@ -1549,11 +2633,25 @@ fn pack_read_response(
 }
 
 fn pack_propose_response(proposal: Proposal) -> String {
-    let full = serialize_compact(&json!({
-        "queued": true,
-        "truncated": false,
-        "proposal": proposal
-    }));
+    let suppressed = proposal.status == ProposalStatus::Dismissed;
+    let build = |p: &Proposal, truncated: bool| -> String {
+        if suppressed {
+            serialize_compact(&json!({
+                "queued": false,
+                "suppressed": true,
+                "reason": "dismissed_cooldown_7d",
+                "truncated": truncated,
+                "proposal": p
+            }))
+        } else {
+            serialize_compact(&json!({
+                "queued": true,
+                "truncated": truncated,
+                "proposal": p
+            }))
+        }
+    };
+    let full = build(&proposal, false);
     if full.len() <= MAX_INLINE_BYTES {
         return full;
     }
@@ -1567,11 +2665,7 @@ fn pack_propose_response(proposal: Proposal) -> String {
         let cut = snap_utf8_floor(&proposal.content, mid);
         let mut p = proposal.clone();
         p.content = proposal.content[..cut].to_string();
-        let encoded = serialize_compact(&json!({
-            "queued": true,
-            "truncated": true,
-            "proposal": p
-        }));
+        let encoded = build(&p, true);
         if encoded.len() <= MAX_INLINE_BYTES {
             best_cut = cut;
             if mid == hi {
@@ -1587,11 +2681,7 @@ fn pack_propose_response(proposal: Proposal) -> String {
     }
     let mut p = proposal;
     p.content = p.content[..best_cut].to_string();
-    serialize_compact(&json!({
-        "queued": true,
-        "truncated": true,
-        "proposal": p
-    }))
+    build(&p, true)
 }
 
 fn cap_markdown_resource(base_uri: &str, full_md: &str, offset: usize) -> String {
@@ -1678,7 +2768,7 @@ mod tests {
         );
 
         let tools = resp["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 5);
+        assert_eq!(tools.len(), 7);
         let search = tools.iter().find(|t| t["name"] == "engram_search").unwrap();
         assert_eq!(search["inputSchema"]["properties"]["limit"]["minimum"], 1);
         assert_eq!(search["inputSchema"]["properties"]["limit"]["maximum"], 50);
@@ -2294,8 +3384,8 @@ mod tests {
                 None => break,
             }
         }
-        assert!(r_pages >= 2, "102 resources must paginate across multiple <= 8,800 B pages");
-        assert_eq!(total_resources, 102, "must visit engram://active + engram://ribbon + all 100 live notes");
+        assert!(r_pages >= 2, "103 resources must paginate across multiple <= 8,800 B pages");
+        assert_eq!(total_resources, 103, "must visit engram://active + engram://ribbon + ui://engram/whispers.html + all 100 live notes");
     }
 
     #[test]
@@ -2354,7 +3444,14 @@ mod tests {
         let skip_direct_priv = execute_cli_propose(&store, None, Some(&priv_note.id), "insight", "Sleep", "Nope").unwrap();
         assert_eq!(skip_direct_priv["queued"], false);
         assert_eq!(skip_direct_priv["skipped"], true);
-        assert_eq!(skip_direct_priv["reason"], "note_is_local_private");
+        assert_eq!(skip_direct_priv["reason"], "note_not_found_or_not_live");
+
+        // Wall 5 negative control: private Local note and missing note MUST emit byte-identical reason
+        let skip_missing = execute_cli_propose(&store, None, Some("nonexistent-note-id-404"), "insight", "Sleep", "Nope").unwrap();
+        assert_eq!(skip_missing["queued"], false);
+        assert_eq!(skip_missing["skipped"], true);
+        assert_eq!(skip_missing["reason"], skip_direct_priv["reason"]);
+        assert_eq!(skip_missing["reason"], "note_not_found_or_not_live");
 
         let ok_prop = execute_cli_propose(&store, Some("Hippo"), None, "insight", "Sleep", "Verified micro-skill insight").unwrap();
         assert_eq!(ok_prop["queued"], true);
@@ -2456,5 +3553,535 @@ mod tests {
         let store = VaultStore::open(dir.path()).unwrap();
         let rc = run_cli_mode(&store, &["--cli".to_string(), "doctor".to_string()]);
         assert_eq!(rc, 0);
+    }
+
+    #[test]
+    fn mcp_app_resource_tools_and_absolute_wall5_invariants() {
+        let dir = TempDir::new().unwrap();
+        let store = VaultStore::open(dir.path()).unwrap();
+
+        let live_note = store
+            .create_note(
+                Some("# Live Research Hub\n\n#radar #connectome\n- [ ] Check Gr(4,8)\nBody content visible.".into()),
+                Some("Research".into()),
+                true,
+            )
+            .unwrap();
+        let private_note = store
+            .create_note(
+                Some("# Secret Diary\n\nTOP_SECRET_PRIVATE_BODY_9911".into()),
+                Some("PrivateWs".into()),
+                false,
+            )
+            .unwrap();
+        let expired_note = store
+            .create_note(
+                Some("# Expired Ephemeral\n\nEXPIRED_SECRET_BODY_8822".into()),
+                Some("Research".into()),
+                false,
+            )
+            .unwrap();
+        store
+            .update_note(
+                &expired_note.id,
+                UpdateNotePatch {
+                    live: Some(false),
+                    live_until: Some(Some((Utc::now() - Duration::minutes(10)).to_rfc3339())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        store
+            .add_proposal(
+                &live_note.id,
+                "Radar",
+                ProposalKind::Insight,
+                "[Radar] RECORD_BEATEN Gr(4,8)_N32",
+            )
+            .unwrap();
+
+        // 1. tools/list: verify engram_open_pane + engram_app_snapshot metadata AND zero note-body mutation tools (Absolute Wall 5)
+        let list_resp = handle_request(
+            &store,
+            &json!({"jsonrpc":"2.0","id":101,"method":"tools/list","params":{}}),
+        )
+        .unwrap();
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+        let mut saw_open = false;
+        let mut saw_snap = false;
+        for tool in tools {
+            let tname = tool["name"].as_str().unwrap();
+            let low = tname.to_ascii_lowercase();
+            for forbidden in ["accept", "dismiss", "update", "write", "edit", "delete", "create"] {
+                assert!(
+                    !low.contains(forbidden),
+                    "Absolute Wall 5 violation: forbidden mutation tool exposed: {tname}"
+                );
+            }
+            if tname == "engram_open_pane" {
+                saw_open = true;
+                assert_eq!(tool["_meta"]["ui"]["resourceUri"], MCP_APP_RESOURCE_URI);
+                let eps = tool["_meta"]["com.google.antigravity/ui"]["entrypoints"]
+                    .as_array()
+                    .unwrap();
+                assert_eq!(eps.len(), 2);
+                assert_eq!(eps[0]["type"], "aux_pane");
+                assert_eq!(eps[0]["hideFloatingComposer"], true);
+                assert_eq!(eps[1]["type"], "global");
+            }
+            if tname == "engram_app_snapshot" {
+                saw_snap = true;
+                assert_eq!(tool["_meta"]["ui"]["visibility"], json!(["app"]));
+            }
+        }
+        assert!(saw_open, "tools/list must expose engram_open_pane");
+        assert!(saw_snap, "tools/list must expose engram_app_snapshot");
+
+        // 2. resources/read ui://engram/whispers.html: MIME, non-empty, <= 512 KiB, zero external script/link tags
+        let res_resp = handle_request(
+            &store,
+            &json!({"jsonrpc":"2.0","id":102,"method":"resources/read","params":{"uri": MCP_APP_RESOURCE_URI}}),
+        )
+        .unwrap();
+        let item = &res_resp["result"]["contents"][0];
+        assert_eq!(item["uri"], MCP_APP_RESOURCE_URI);
+        assert_eq!(item["mimeType"], MCP_APP_MIME_TYPE);
+        assert_eq!(item["_meta"]["ui"]["prefersBorder"], false);
+        let html = item["text"].as_str().unwrap();
+        assert!(!html.is_empty() && html.contains("<!doctype html>"));
+        assert!(
+            html.len() <= MAX_MCP_APP_HTML_BYTES,
+            "MCP App HTML exceeded {MAX_MCP_APP_HTML_BYTES} B: {}",
+            html.len()
+        );
+        let lower_html = html.to_ascii_lowercase();
+        assert!(!lower_html.contains("src=\"http://") && !lower_html.contains("src=\"https://"));
+        assert!(!lower_html.contains("href=\"http://") && !lower_html.contains("href=\"https://"));
+
+        // 3. engram_open_pane returns lean <= 4 KiB trajectory payload with {} empty args
+        let open_resp = call_tool(&store, "engram_open_pane", json!({}));
+        assert_eq!(open_resp["result"]["isError"], false);
+        let open_text = open_resp["result"]["content"][0]["text"].as_str().unwrap();
+        let open_sc = &open_resp["result"]["structuredContent"];
+        assert!(open_text.len() <= MAX_OPEN_PANE_BYTES);
+        assert!(serialize_compact(open_sc).len() <= MAX_OPEN_PANE_BYTES);
+        assert_eq!(open_sc["liveCount"], 1);
+        assert_eq!(open_sc["pendingProposalCount"], 1);
+
+        // 4. engram_app_snapshot hydrates Live notes & pending whispers while excluding private/expired notes
+        let snap_resp = call_tool(&store, "engram_app_snapshot", json!({}));
+        assert_eq!(snap_resp["result"]["isError"], false);
+        let snap_sc = &snap_resp["result"]["structuredContent"];
+        let snap_encoded = serialize_compact(snap_sc);
+        assert!(snap_encoded.len() <= MAX_APP_SNAPSHOT_BYTES);
+        assert_eq!(snap_sc["liveCount"], 1);
+        assert_eq!(snap_sc["totalPendingProposals"], 1);
+        assert_eq!(snap_sc["wall5ReadOnly"], true);
+        assert_eq!(snap_sc["selectedNote"]["id"], live_note.id);
+        assert_eq!(snap_sc["allPendingProposals"][0]["source"], "Radar");
+        assert!(!snap_encoded.contains("TOP_SECRET_PRIVATE_BODY_9911"));
+        assert!(!snap_encoded.contains("EXPIRED_SECRET_BODY_8822"));
+        assert!(!snap_encoded.contains(&private_note.id));
+        assert!(!snap_encoded.contains(&expired_note.id));
+
+        // 5. Uniform privacy rejection on private, expired, and unknown note_id (zero existence oracle)
+        for tool_name in ["engram_open_pane", "engram_app_snapshot"] {
+            let r_priv = call_tool(&store, tool_name, json!({"note_id": private_note.id}));
+            let r_exp = call_tool(&store, tool_name, json!({"note_id": expired_note.id}));
+            let r_miss = call_tool(&store, tool_name, json!({"note_id": "nonexistent-note-id"}));
+            for r in [&r_priv, &r_exp, &r_miss] {
+                assert_eq!(r["result"]["isError"], true, "{tool_name} must reject non-Live/missing note");
+                assert_eq!(
+                    r["result"]["content"][0]["text"],
+                    "Note not found or not Live.",
+                    "{tool_name} must use uniform rejection text"
+                );
+            }
+        }
+
+        // 6. Strict -32602 rejection on invalid proposal_status
+        let bad_st = call_tool(
+            &store,
+            "engram_app_snapshot",
+            json!({"proposal_status": "bogus"}),
+        );
+        assert_eq!(bad_st["error"]["code"], -32602);
+    }
+
+    #[test]
+    fn wave2a_plus_queue_extraction_stage_invariant_hash_and_wall5_isolation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VaultStore::open(tmp.path()).unwrap();
+
+        let live_body = concat!(
+            "# Breakthrough Frontier Queue\n\n",
+            "- [ ] #needle [P1] Test Leech n=17 glued section — kill if G > 0.068\n",
+            "- [ ] #p0 #implement Tighten Gr(4,8) N=32 KKT solver\n",
+            "- [ ] #certify Close Lean lemma in lattice_quantizer_frontier\n",
+            "- [x] Completed baseline task\n",
+            "```markdown\n",
+            "- [ ] #p0 Ignored fenced code example\n",
+            "```\n"
+        );
+        let live_note = store
+            .create_note(Some(live_body.into()), Some("Research".into()), true)
+            .unwrap();
+        let _private_note = store
+            .create_note(
+                Some("# Private\n- [ ] #p0 SECRET_PRIVATE_TASK_7744\n".into()),
+                Some("Research".into()),
+                false,
+            )
+            .unwrap();
+
+        // Hash stability across stage + priority promotion (#needle [P1] -> #implement [P0])
+        let (_, _, h_before) =
+            parse_task_stage_and_priority("#needle [P1] Test Leech n=17 glued section — kill if G > 0.068");
+        let (st_after, pr_after, h_after) =
+            parse_task_stage_and_priority("#implement [P0]   Test Leech n=17 glued section — kill if G > 0.068");
+        assert_eq!(h_before, h_after, "taskHash must stay invariant across stage/priority promotion");
+        assert_eq!(st_after, "implement");
+        assert_eq!(pr_after, Some(0));
+
+        // Attach a pending [Needle:<hash>] verdict whisper and a dismissed [Run:<hash>] whisper
+        let needle_src = format!("Antigravity · Needle:{h_before}");
+        let needle_content =
+            format!("[Needle:{h_before}] PROMOTE -> #implement: survived 2s Z3 + graveyard check");
+        let needle_prop = store
+            .add_proposal(
+                &live_note.id,
+                &needle_src,
+                ProposalKind::Insight,
+                &needle_content,
+            )
+            .unwrap();
+        let (_, _, h_impl) =
+            parse_task_stage_and_priority("#p0 #implement Tighten Gr(4,8) N=32 KKT solver");
+        let run_src = format!("Antigravity · Run:{h_impl}");
+        let run_content = format!("[Run:{h_impl}] Implemented KKT refinement, all tests green.");
+        let run_prop = store
+            .add_proposal(&live_note.id, &run_src, ProposalKind::Insight, &run_content)
+            .unwrap();
+        store.dismiss_proposal(&run_prop.id).unwrap();
+
+        // engram_open_pane exposes openTaskCount excluding private & fenced tasks
+        let open_resp = call_tool(&store, "engram_open_pane", json!({}));
+        assert_eq!(open_resp["result"]["isError"], false);
+        assert_eq!(open_resp["result"]["structuredContent"]["openTaskCount"], 3);
+
+        // engram_app_snapshot sorts by priority (P0 first), correlates hashes read-only, and excludes private tasks
+        let snap_resp = call_tool(&store, "engram_app_snapshot", json!({}));
+        assert_eq!(snap_resp["result"]["isError"], false);
+        let sc = &snap_resp["result"]["structuredContent"];
+        let encoded = serialize_compact(sc);
+        assert!(!encoded.contains("SECRET_PRIVATE_TASK_7744"));
+        assert!(!serialize_compact(&sc["allOpenTasks"]).contains("Ignored fenced code example"));
+        assert!(!serialize_compact(&sc["selectedNoteTasks"]).contains("Ignored fenced code example"));
+        assert_eq!(sc["totalOpenTasks"], 3);
+        let tasks = sc["allOpenTasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 3);
+
+        // 1st task: P0 #implement (with dismissed Run:<hash>)
+        assert_eq!(tasks[0]["priority"], 0);
+        assert_eq!(tasks[0]["stage"], "implement");
+        assert_eq!(tasks[0]["hash"], h_impl);
+        assert_eq!(tasks[0]["runStatus"], "dismissed");
+        assert_eq!(tasks[0]["runProposalId"], run_prop.id);
+
+        // 2nd task: P1 #needle (with pending Needle:<hash>)
+        assert_eq!(tasks[1]["priority"], 1);
+        assert_eq!(tasks[1]["stage"], "needle");
+        assert_eq!(tasks[1]["hash"], h_before);
+        assert_eq!(tasks[1]["needleStatus"], "pending");
+        assert_eq!(tasks[1]["needleProposalId"], needle_prop.id);
+
+        // 3rd task: untagged priority #certify
+        assert_eq!(tasks[2]["priority"], Value::Null);
+        assert_eq!(tasks[2]["stage"], "certify");
+
+        // selectedNoteTasks matches line order for selected live note
+        assert_eq!(sc["selectedNoteTasks"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn wave2a_hardening_csp_uniform_wall5_snapshot_notes_cap_and_7d_cooldown() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VaultStore::open(tmp.path()).unwrap();
+
+        let live = store
+            .create_note(
+                Some("# Live Hub\n\nVisible content.".into()),
+                Some("Research".into()),
+                true,
+            )
+            .unwrap();
+        let priv_note = store
+            .create_note(
+                Some("# Private Vault\n\nSUPER_SECRET_BODY_4455".into()),
+                Some("Private".into()),
+                false,
+            )
+            .unwrap();
+
+        // 1. Explicit empty-domain _meta.ui.csp in BOTH resources/list and resources/read
+        let expected_csp = json!({
+            "connectDomains": [],
+            "resourceDomains": [],
+            "frameDomains": [],
+            "baseUriDomains": []
+        });
+        let rlist = handle_request(
+            &store,
+            &json!({"jsonrpc":"2.0","id":201,"method":"resources/list","params":{}}),
+        )
+        .unwrap();
+        let app_entry = rlist["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["uri"] == MCP_APP_RESOURCE_URI)
+            .expect("ui://engram/whispers.html in resources/list");
+        assert_eq!(app_entry["_meta"]["ui"]["csp"], expected_csp);
+
+        let rread = handle_request(
+            &store,
+            &json!({"jsonrpc":"2.0","id":202,"method":"resources/read","params":{"uri": MCP_APP_RESOURCE_URI}}),
+        )
+        .unwrap();
+        assert_eq!(
+            rread["result"]["contents"][0]["_meta"]["ui"]["csp"],
+            expected_csp
+        );
+
+        // 2. Uniform Wall-5 rejection ("Note not found or not Live.") with zero existence oracle
+        //    across ALL note-targeted tools and resources/read engram://note/<id>.
+        for target_id in [priv_note.id.as_str(), "nonexistent-note-id-9999"] {
+            for (tool, args) in [
+                ("engram_read", json!({"note_id": target_id})),
+                (
+                    "engram_propose_block",
+                    json!({"note_id": target_id, "content": "Hello"}),
+                ),
+                ("engram_list_proposals", json!({"note_id": target_id})),
+                ("engram_open_pane", json!({"note_id": target_id})),
+                ("engram_app_snapshot", json!({"note_id": target_id})),
+            ] {
+                let resp = call_tool(&store, tool, args);
+                assert_eq!(
+                    resp["result"]["isError"], true,
+                    "{tool} must return isError=true for {target_id}"
+                );
+                assert_eq!(
+                    resp["result"]["content"][0]["text"], WALL5_NOT_LIVE_ERR,
+                    "{tool} must return uniform Wall-5 message for {target_id}"
+                );
+            }
+
+            let res_note = handle_request(
+                &store,
+                &json!({"jsonrpc":"2.0","id":203,"method":"resources/read","params":{"uri": format!("engram://note/{target_id}")}}),
+            )
+            .unwrap();
+            assert_eq!(res_note["error"]["code"], -32001);
+            assert_eq!(res_note["error"]["message"], WALL5_NOT_LIVE_ERR);
+        }
+
+        // 3. Dismissed whisper 7-day suppression through engram_propose_block & CLI propose
+        let p_first = parse_tool_json(&call_tool(
+            &store,
+            "engram_propose_block",
+            json!({"note_id": live.id, "content": "Check   duplicate\twhisper", "kind": "insight"}),
+        ));
+        assert_eq!(p_first["queued"], true);
+        let pid = p_first["proposal"]["id"].as_str().unwrap();
+        store.dismiss_proposal(pid).unwrap();
+
+        let p_suppressed = parse_tool_json(&call_tool(
+            &store,
+            "engram_propose_block",
+            json!({"note_id": live.id, "content": "CHECK DUPLICATE WHISPER", "kind": "insight"}),
+        ));
+        assert_eq!(p_suppressed["queued"], false);
+        assert_eq!(p_suppressed["suppressed"], true);
+        assert_eq!(p_suppressed["reason"], "dismissed_cooldown_7d");
+        assert_eq!(p_suppressed["proposal"]["id"], pid);
+
+        let cli_suppressed = execute_cli_propose(
+            &store,
+            None,
+            Some(&live.id),
+            "insight",
+            "Connectome",
+            "check duplicate whisper",
+        )
+        .unwrap();
+        assert_eq!(cli_suppressed["queued"], false);
+        assert_eq!(cli_suppressed["skipped"], true);
+        assert_eq!(cli_suppressed["reason"], "dismissed_cooldown_7d");
+
+        // 4. Snapshot 256 KiB cap trims `filtered_notes` cleanly when 50 notes exceed 256 KiB total
+        let big_vault_dir = tempfile::tempdir().unwrap();
+        let big_store = VaultStore::open(big_vault_dir.path()).unwrap();
+        // Single shared 6.5 KiB workspace name keeps `workspaces` to 1 entry (~6.5 KiB) while
+        // 50 `notes` entries total > 330 KiB, directly exercising `filtered_notes` trimming.
+        let shared_long_ws = format!("ws-{}", "X".repeat(6_500));
+        for i in 0..50 {
+            let body = format!("# Stress Note #{i:02}\n\nSummary body {i}");
+            big_store
+                .create_note(Some(body), Some(shared_long_ws.clone()), true)
+                .unwrap();
+        }
+        let big_snap = call_tool(&big_store, "engram_app_snapshot", json!({}));
+        assert_eq!(big_snap["result"]["isError"], false);
+        let sc = &big_snap["result"]["structuredContent"];
+        let encoded = serialize_compact(sc);
+        assert!(
+            encoded.len() <= MAX_APP_SNAPSHOT_BYTES,
+            "snapshot exceeded 256 KiB cap: {} B",
+            encoded.len()
+        );
+        assert_eq!(sc["notesTruncated"], true);
+        assert!(sc["notes"].as_array().unwrap().len() < 50);
+    }
+
+    #[test]
+    fn wave3c_cli_status_ref_tags_wall5_negative_control_and_zero_db_writes() {
+        use engram_core::{INDEX_DB_NAME, MAX_PENDING_PROPOSALS_PER_NOTE};
+        use std::fs;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VaultStore::open(tmp.path()).unwrap();
+
+        let live = store
+            .create_note(
+                Some("# Live Status Hub\n\nVisible content.".into()),
+                Some("Research".into()),
+                true,
+            )
+            .unwrap();
+        let priv_note = store
+            .create_note(
+                Some("# Top Secret Private Title 999\n\nPRIVATE_SECRET_BODY_5511".into()),
+                Some("SecretWs".into()),
+                true,
+            )
+            .unwrap();
+
+        let p_acc = store
+            .add_proposal(&live.id, "Radar", ProposalKind::Insight, "Accept me [ref:acc_tag]")
+            .unwrap();
+        store.accept_proposal(&p_acc.id).unwrap();
+
+        let p_dis = store
+            .add_proposal(&live.id, "Radar", ProposalKind::Insight, "Dismiss me [ref:dis_tag]")
+            .unwrap();
+        store.dismiss_proposal(&p_dis.id).unwrap();
+
+        let p_evict = store
+            .add_proposal(&live.id, "Radar", ProposalKind::Insight, "Evict me [ref:evict_tag]")
+            .unwrap();
+        // Fill per-note pending cap so oldest proposal (p_evict, earliest UUIDv7/created) is evicted.
+        for i in 0..MAX_PENDING_PROPOSALS_PER_NOTE {
+            store
+                .add_proposal(&live.id, "Radar", ProposalKind::Task, &format!("Cap fill #{i}"))
+                .unwrap();
+        }
+        let p_pend = store
+            .add_proposal(&live.id, "Radar", ProposalKind::Insight, "Still pending [ref:pend_tag]")
+            .unwrap();
+
+        // Attach proposal to priv_note while Live, then toggle priv_note to Private Local.
+        store
+            .add_proposal(
+                &priv_note.id,
+                "Radar",
+                ProposalKind::Insight,
+                "Private proposal [ref:secret_priv_tag]",
+            )
+            .unwrap();
+        store
+            .update_note(
+                &priv_note.id,
+                UpdateNotePatch {
+                    live: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Snapshot DB change counter + WAL bytes BEFORE strictly read-only CLI status query.
+        let db_path = tmp.path().join(INDEX_DB_NAME);
+        let wal_path = tmp.path().join(format!("{INDEX_DB_NAME}-wal"));
+        let before_header = fs::read(&db_path).unwrap();
+        let before_cc = before_header[24..28].to_vec();
+        let before_wal = fs::read(&wal_path).unwrap_or_default();
+
+        // Verify read-only subcommand detection & repeated/comma-separated CLI args.
+        let cli_args: Vec<String> = vec![
+            "--cli".into(),
+            "status".into(),
+            "--vault".into(),
+            tmp.path().to_string_lossy().to_string(),
+            "--ref-tags".into(),
+            "pend_tag,acc_tag,dis_tag".into(),
+            "--ref-tags=evict_tag".into(),
+            "--ref-tags".into(),
+            "secret_priv_tag,missing_404_tag".into(),
+        ];
+        assert!(is_cli_readonly_status(&cli_args));
+
+        let ro_store = VaultStore::open_readonly(tmp.path());
+        assert_eq!(run_cli_mode(&ro_store, &cli_args), 0);
+
+        let val = execute_cli_status(
+            &ro_store,
+            &[
+                "pend_tag".into(),
+                "acc_tag".into(),
+                "dis_tag".into(),
+                "evict_tag".into(),
+                "secret_priv_tag".into(),
+                "missing_404_tag".into(),
+            ],
+        )
+        .unwrap();
+
+        let encoded = serialize_compact(&val);
+        assert_eq!(val["ok"], true);
+        let statuses = &val["statuses"];
+        assert_eq!(statuses["pend_tag"]["status"], "pending");
+        assert_eq!(statuses["pend_tag"]["proposal_id"], p_pend.id);
+        assert!(statuses["pend_tag"]["updated_at"].is_string());
+
+        assert_eq!(statuses["acc_tag"]["status"], "accepted");
+        assert_eq!(statuses["acc_tag"]["proposal_id"], p_acc.id);
+        assert!(statuses["acc_tag"]["updated_at"].is_string());
+
+        assert_eq!(statuses["dis_tag"]["status"], "dismissed");
+        assert_eq!(statuses["dis_tag"]["proposal_id"], p_dis.id);
+        assert!(statuses["dis_tag"]["updated_at"].is_string());
+
+        assert_eq!(statuses["evict_tag"]["status"], "evicted");
+        assert_eq!(statuses["evict_tag"]["proposal_id"], p_evict.id);
+        assert!(statuses["evict_tag"]["updated_at"].is_string());
+
+        // Wall-5 Negative Control: Private note's ref_tag MUST emit byte-identical output
+        // as a completely nonexistent ref_tag, with ZERO note titles/bodies/IDs leaked!
+        assert_eq!(
+            serialize_compact(&statuses["secret_priv_tag"]),
+            serialize_compact(&statuses["missing_404_tag"])
+        );
+        assert_eq!(statuses["secret_priv_tag"], json!({"status": "not_found"}));
+        assert!(!encoded.contains("Top Secret Private Title 999"));
+        assert!(!encoded.contains("PRIVATE_SECRET_BODY_5511"));
+        assert!(!encoded.contains(&priv_note.id));
+        assert!(!encoded.contains(&live.id));
+
+        // Zero DB writes check
+        let after_header = fs::read(&db_path).unwrap();
+        let after_wal = fs::read(&wal_path).unwrap_or_default();
+        assert_eq!(before_cc, &after_header[24..28], "CLI status must perform 0 DB writes");
+        assert_eq!(before_wal, after_wal, "CLI status must not touch SQLite WAL");
     }
 }

@@ -15,9 +15,35 @@ $McpBinaryDest = Join-Path $BinDir 'engram-mcp.exe'
 $McpBinaryNew = Join-Path $BinDir 'engram-mcp.new.exe'
 
 if (-not $SkipBuild -or -not (Test-Path $McpBinarySrc)) {
-  Write-Host 'Building release Engram MCP server binary...'
   Push-Location $RepoRoot
   try {
+    # Ensure single-file MCP App HTML asset (embedded via include_str!) is fresh before cargo build.
+    $McpAppHtml = Join-Path $RepoRoot 'crates\engram-mcp\assets\whispers.html'
+    $McpAppSrcDir = Join-Path $RepoRoot 'src\mcp-app'
+    $McpAppConfig = Join-Path $RepoRoot 'vite.mcp-app.config.ts'
+    if (Test-Path -LiteralPath $McpAppSrcDir -PathType Container) {
+      $needUiBuild = -not (Test-Path -LiteralPath $McpAppHtml -PathType Leaf)
+      if (-not $needUiBuild) {
+        $htmlMtime = (Get-Item -LiteralPath $McpAppHtml).LastWriteTimeUtc
+        $uiInputs = @(Get-ChildItem -LiteralPath $McpAppSrcDir -Recurse -File -ErrorAction SilentlyContinue)
+        foreach ($extra in @($McpAppConfig, (Join-Path $RepoRoot 'package.json'))) {
+          if (Test-Path -LiteralPath $extra -PathType Leaf) {
+            $uiInputs += Get-Item -LiteralPath $extra
+          }
+        }
+        foreach ($uf in $uiInputs) {
+          if ($uf.LastWriteTimeUtc -gt $htmlMtime) {
+            $needUiBuild = $true
+            break
+          }
+        }
+      }
+      if ($needUiBuild) {
+        Write-Host 'Building Engram Live MCP App single-file bundle...'
+        npm run build:mcp-app
+      }
+    }
+    Write-Host 'Building release Engram MCP server binary...'
     cargo build --release --bin engram-mcp
   } finally {
     Pop-Location
