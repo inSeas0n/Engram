@@ -82,6 +82,8 @@ pwsh -NoLogo -NoProfile -NonInteractive -File .\scripts\install-plugin.ps1
 
 *AI Assistance Disclosure:* This work made use of **Gemini 4 Neon xHigh** AI assistance for Rust/Tauri/TypeScript implementation drafting and test engineering. All architecture decisions, privacy invariants, builds, and test suites were independently verified by the author.
 
+*Affiliation Disclaimer:* This work is independent research and software by Jordan D. Endres and is not affiliated with, endorsed by, sponsored by, or officially connected to Google LLC, Google DeepMind, or Alphabet Inc. Any references to Gemini or Google products denote third-party tools used or evaluated; all trademarks belong to their respective owners.
+
 ## License
 
 MIT License — see [LICENSE](LICENSE).
