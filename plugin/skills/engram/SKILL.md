@@ -40,6 +40,7 @@ Engram stores plain Markdown scratchpad notes in `~/.antigravity/notes/` (config
 | `engram://ribbon` / `engram://active` / `engram://note/<id>` | MCP Markdown resources exposing compact L0 Live headers and full Live notes (`<= 8,800 B` with `?offset=<byte>`). |
 | `engram-mcp.exe --cli propose [--workspace <ws>] --kind <k> --author <a> --content "<text>"` | Headless Wall-5 whisper CLI: uses `--content` (never `--body`; embed `[ref:<tag>]` inline), returns uniform `"note_not_found_or_not_live"` on missing/private notes. |
 | `engram-mcp.exe --cli status --ref-tags <csv>` | Strictly read-only Wall-5 status lookup distinguishing `pending`, `accepted`, `dismissed`, `expired`, and `evicted` whispers. |
+| `engram-mcp.exe --cli list-live [--vault <dir>] [--workspace <ws>] [--include-body]` | Strictly read-only Wall-5 Live listing (`VaultStore::list_live_full_notes_readonly`, `"readonly": true`, `0` SQLite writes/dir creations, `<= 32 KiB`/note cap; `--cli status`/`doctor` also `open_readonly`, unknown flags exit `2`). Stage a `TemporaryDirectory` copy only as a legacy fallback when `--cli doctor` lacks `"readonly": true`. |
 
 ## Verification
 
