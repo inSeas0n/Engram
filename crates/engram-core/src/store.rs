@@ -7,6 +7,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -126,7 +127,10 @@ struct PendingUpsert {
 
 enum TxNoteState {
     Fresh(Note),
+    MissingNoWrite,
     MissingCleaned,
+    NotLiveNoWrite,
+    InvalidIdNoWrite(String),
     InvalidIdCleaned(String),
 }
 
@@ -398,7 +402,7 @@ impl VaultStore {
             let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
                 continue;
             };
-            if !ext.eq_ignore_ascii_case("md") {
+            if ext != "md" {
                 continue;
             }
             let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
@@ -550,10 +554,18 @@ impl VaultStore {
 
     pub fn get_note(&self, id: &str) -> VaultResult<Note> {
         let path = self.note_path(id)?;
-        let mut conn = self.connect()?;
+        let expected_file_name = format!("{id}.md");
 
         match fs::metadata(&path) {
             Ok(file_meta) if file_meta.is_file() => {
+                // Enforce exact case-sensitive on-disk filename match BEFORE touching SQLite
+                // or reading disk (closes NTFS case-insensitive private-note oracles and
+                // prevents phantom duplicate rows for omitted-id Live notes).
+                if !path_matches_exact_filename(&path, &expected_file_name) {
+                    return Err(VaultError::NoteNotFound(id.to_string()));
+                }
+
+                let mut conn = self.connect()?;
                 let (mtime_ns, size) = file_stat(&file_meta);
                 let existing = query_note_with_stat(&conn, id)?;
                 if let Some((note, Some(db_mtime), Some(db_size), Some(_))) = existing {
@@ -569,10 +581,16 @@ impl VaultStore {
                 let fallback_ts = file_modified_iso(&path);
                 let (meta, body) = parse_markdown(&raw, id, &fallback_ts);
                 if meta.id != id || self.note_path(&meta.id).is_err() {
-                    let tx = conn.transaction()?;
-                    delete_note_rows_in_tx(&tx, id)?;
-                    tx.commit()?;
-                    return Err(VaultError::InvalidId(meta.id));
+                    // Check liveness BEFORE any SQLite mutation and NEVER leak `meta.id` in errors.
+                    if !meta.is_live_at(Utc::now()) {
+                        return Err(VaultError::NoteNotLive(id.to_string()));
+                    }
+                    if has_stale_note_rows(&conn, id)? {
+                        let tx = conn.transaction()?;
+                        delete_note_rows_in_tx(&tx, id)?;
+                        tx.commit()?;
+                    }
+                    return Err(VaultError::InvalidId(id.to_string()));
                 }
 
                 let title = derive_title(&body);
@@ -599,15 +617,8 @@ impl VaultStore {
             }
             Ok(_) | Err(_) => {
                 // File missing on disk: clean up any stale index or proposal rows and report NoteNotFound.
-                let has_stale: bool = conn
-                    .query_row(
-                        "SELECT 1 FROM notes WHERE id = ?1 UNION ALL SELECT 1 FROM proposals WHERE note_id = ?1 LIMIT 1",
-                        params![id],
-                        |_| Ok(()),
-                    )
-                    .optional()?
-                    .is_some();
-                if has_stale {
+                let mut conn = self.connect()?;
+                if has_stale_note_rows(&conn, id)? {
                     let tx = conn.transaction()?;
                     delete_note_rows_in_tx(&tx, id)?;
                     tx.commit()?;
@@ -646,6 +657,13 @@ impl VaultStore {
             None => None,
         };
 
+        let expected_file_name = format!("{id}.md");
+        if let Ok(file_meta) = fs::metadata(&path) {
+            if file_meta.is_file() && !path_matches_exact_filename(&path, &expected_file_name) {
+                return Err(VaultError::NoteNotFound(id.to_string()));
+            }
+        }
+
         // Serialize read-modify-write inside an IMMEDIATE transaction so concurrent
         // proposal acceptance or metadata updates never clobber prose or frontmatter.
         let mut conn = self.connect()?;
@@ -653,9 +671,18 @@ impl VaultStore {
 
         let current = match self.refresh_note_in_tx(&tx, id, &path)? {
             TxNoteState::Fresh(note) => note,
+            TxNoteState::MissingNoWrite => {
+                return Err(VaultError::NoteNotFound(id.to_string()));
+            }
             TxNoteState::MissingCleaned => {
                 tx.commit()?;
                 return Err(VaultError::NoteNotFound(id.to_string()));
+            }
+            TxNoteState::NotLiveNoWrite => {
+                return Err(VaultError::NoteNotLive(id.to_string()));
+            }
+            TxNoteState::InvalidIdNoWrite(bad_id) => {
+                return Err(VaultError::InvalidId(bad_id));
             }
             TxNoteState::InvalidIdCleaned(bad_id) => {
                 tx.commit()?;
@@ -730,9 +757,10 @@ impl VaultStore {
 
     pub fn delete_note(&self, id: &str) -> VaultResult<()> {
         let path = self.note_path(id)?;
+        let expected_file_name = format!("{id}.md");
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        if path.exists() {
+        if path.is_file() && path_matches_exact_filename(&path, &expected_file_name) {
             fs::remove_file(&path)?;
         }
         delete_note_rows_in_tx(&tx, id)?;
@@ -794,9 +822,161 @@ impl VaultStore {
         Ok(results)
     }
 
+    /// Strictly read-only, zero-write listing of currently Live notes directly from `.md` files.
+    /// Performs 0 directory creation, 0 SQLite opens, and 0 WAL/SHM mutations while enforcing
+    /// identical Wall-5 filename-stem, frontmatter-id, and `Note::is_live_at(now)` invariants.
+    pub fn list_live_full_notes_readonly(&self, workspace: Option<&str>) -> VaultResult<Vec<Note>> {
+        if !self.root.is_dir() {
+            return Ok(Vec::new());
+        }
+        let ws_filter = workspace.map(str::trim).filter(|s| !s.is_empty());
+        let now = Utc::now();
+        let mut results: Vec<Note> = Vec::new();
+
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
+            let path = entry.path();
+            let Ok(file_meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if !file_meta.is_file() {
+                continue;
+            }
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            if ext != "md" {
+                continue;
+            }
+            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if stem.starts_with('.') || self.note_path(stem).is_err() {
+                continue;
+            }
+            let raw = match fs::read_to_string(&path) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let fallback_ts = file_modified_iso(&path);
+            let (meta, body) = parse_markdown(&raw, stem, &fallback_ts);
+            if meta.id != stem || self.note_path(&meta.id).is_err() {
+                continue;
+            }
+            if !meta.is_live_at(now) {
+                continue;
+            }
+            if let Some(ws) = ws_filter {
+                let matches_ws = meta
+                    .workspace
+                    .as_deref()
+                    .is_some_and(|w| w.eq_ignore_ascii_case(ws));
+                if !matches_ws {
+                    continue;
+                }
+            }
+            let title = derive_title(&body);
+            let file_path = path.to_string_lossy().to_string();
+            let note = Note {
+                id: meta.id,
+                title,
+                body,
+                live: meta.live,
+                live_until: meta.live_until,
+                workspace: meta.workspace,
+                pinned: meta.pinned,
+                created: meta.created,
+                updated: meta.updated,
+                file_path,
+                pending_proposals: 0,
+            };
+            if note.is_live_at(now) {
+                results.push(note);
+            }
+        }
+
+        results.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.updated.cmp(&a.updated))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(results)
+    }
+
+    /// Return a single active Live note and its proposals from ONE SQLite connection and ONE
+    /// transaction snapshot, eliminating any 2-connection Wall-5 Live->Local TOCTOU window.
+    pub fn get_live_note_with_proposals(
+        &self,
+        id: &str,
+        status_filter: Option<ProposalStatus>,
+    ) -> VaultResult<(Note, Vec<Proposal>)> {
+        let path = self.note_path(id)?;
+        let expected_file_name = format!("{id}.md");
+        let mut conn = self.connect()?;
+
+        match fs::metadata(&path) {
+            Ok(file_meta) if file_meta.is_file() => {
+                if !path_matches_exact_filename(&path, &expected_file_name) {
+                    return Err(VaultError::NoteNotFound(id.to_string()));
+                }
+                let (mtime_ns, size) = file_stat(&file_meta);
+                let now = Utc::now();
+
+                // Fast steady-state path: single DEFERRED read transaction (0 write locks).
+                {
+                    let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
+                    let existing = query_note_with_stat(&tx, id)?;
+                    if let Some((note, Some(db_mtime), Some(db_size), Some(_))) = existing {
+                        if db_mtime == mtime_ns && db_size == size {
+                            if !note.is_live_at(now) {
+                                return Err(VaultError::NoteNotLive(id.to_string()));
+                            }
+                            let proposals = list_proposals_on_conn(&tx, &note.id, status_filter)?;
+                            return Ok((note, proposals));
+                        }
+                    }
+                }
+
+                // Disk file is new or modified: refresh and read proposals in one IMMEDIATE tx.
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                match self.refresh_note_in_tx(&tx, id, &path)? {
+                    TxNoteState::Fresh(note) => {
+                        if !note.is_live_at(now) {
+                            tx.commit()?;
+                            return Err(VaultError::NoteNotLive(id.to_string()));
+                        }
+                        let proposals = list_proposals_on_conn(&tx, &note.id, status_filter)?;
+                        tx.commit()?;
+                        Ok((note, proposals))
+                    }
+                    TxNoteState::NotLiveNoWrite => Err(VaultError::NoteNotLive(id.to_string())),
+                    TxNoteState::InvalidIdCleaned(bad) => {
+                        tx.commit()?;
+                        Err(VaultError::InvalidId(bad))
+                    }
+                    TxNoteState::InvalidIdNoWrite(bad) => Err(VaultError::InvalidId(bad)),
+                    TxNoteState::MissingCleaned => {
+                        tx.commit()?;
+                        Err(VaultError::NoteNotFound(id.to_string()))
+                    }
+                    TxNoteState::MissingNoWrite => Err(VaultError::NoteNotFound(id.to_string())),
+                }
+            }
+            Ok(_) | Err(_) => {
+                if has_stale_note_rows(&conn, id)? {
+                    let tx = conn.transaction()?;
+                    delete_note_rows_in_tx(&tx, id)?;
+                    tx.commit()?;
+                }
+                Err(VaultError::NoteNotFound(id.to_string()))
+            }
+        }
+    }
+
     /// Load all currently Live notes (with preview), joined proposals across Live notes,
     /// optional explicit Live note check, and optional FTS5/LIKE search hits in ONE SQLite
-    /// connection and ONE stat-only disk sync (zero N+1 opens).
+    /// connection, ONE stat-only disk sync, and ONE read transaction snapshot (zero N+1 opens).
     pub fn load_live_snapshot(
         &self,
         req_note_id: Option<&str>,
@@ -807,13 +987,14 @@ impl VaultStore {
         let mut conn = self.connect()?;
         self.sync_from_disk_on_conn(&mut conn)?;
 
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let now = Utc::now();
         let now_us = now.timestamp_micros();
 
         let mut live_notes: Vec<(Note, String)> = Vec::new();
         let mut live_id_set: HashSet<String> = HashSet::new();
         {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "
                 SELECT n.id, n.title, n.body, n.live, n.live_until, n.workspace, n.pinned,
                        n.created, n.updated, n.file_path,
@@ -863,7 +1044,7 @@ impl VaultStore {
         let mut proposals_by_note: HashMap<String, Vec<Proposal>> =
             HashMap::with_capacity(live_notes.len());
         {
-            let mut stmt = conn.prepare(
+            let mut stmt = tx.prepare(
                 "
                 SELECT p.id, p.note_id, p.source, p.kind, p.content, p.status, p.created
                 FROM proposals p
@@ -887,7 +1068,7 @@ impl VaultStore {
 
         let search_hits = match query.map(str::trim).filter(|s| !s.is_empty()) {
             Some(q) => Some(search_notes_on_conn(
-                &conn,
+                &tx,
                 q,
                 workspace,
                 true,
@@ -965,6 +1146,14 @@ impl VaultStore {
         let pending_ttl_cutoff = now - chrono::Duration::days(PROPOSAL_PENDING_TTL_DAYS);
         let dismiss_cooldown_cutoff = now - chrono::Duration::days(PROPOSAL_DISMISS_COOLDOWN_DAYS);
 
+        // Fast-fail case-mismatched NTFS filenames before opening SQLite or starting a write tx.
+        let expected_file_name = format!("{note_id}.md");
+        if let Ok(file_meta) = fs::metadata(&path) {
+            if file_meta.is_file() && !path_matches_exact_filename(&path, &expected_file_name) {
+                return Err(VaultError::NoteNotFound(note_id.to_string()));
+            }
+        }
+
         let mut conn = self.connect()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
 
@@ -972,9 +1161,18 @@ impl VaultStore {
         // the IMMEDIATE write transaction so concurrent Local toggles or deletions cannot race.
         let live_note = match self.refresh_note_in_tx(&tx, note_id, &path)? {
             TxNoteState::Fresh(note) => note,
+            TxNoteState::MissingNoWrite => {
+                return Err(VaultError::NoteNotFound(note_id.to_string()));
+            }
             TxNoteState::MissingCleaned => {
                 tx.commit()?;
                 return Err(VaultError::NoteNotFound(note_id.to_string()));
+            }
+            TxNoteState::NotLiveNoWrite => {
+                return Err(VaultError::NoteNotLive(note_id.to_string()));
+            }
+            TxNoteState::InvalidIdNoWrite(bad_id) => {
+                return Err(VaultError::InvalidId(bad_id));
             }
             TxNoteState::InvalidIdCleaned(bad_id) => {
                 tx.commit()?;
@@ -1161,25 +1359,7 @@ impl VaultStore {
         status_filter: Option<ProposalStatus>,
     ) -> VaultResult<Vec<Proposal>> {
         let conn = self.connect()?;
-        let status_str = status_filter.map(|s| s.as_str().to_string());
-        let mut stmt = conn.prepare(
-            "
-            SELECT id, note_id, source, kind, content, status, created
-            FROM proposals
-            WHERE note_id = ?1
-              AND (
-                    (?2 IS NULL AND status IN ('pending', 'accepted', 'dismissed'))
-                    OR status = ?2
-                  )
-            ORDER BY created DESC
-            ",
-        )?;
-        let rows = stmt.query_map(params![note_id, status_str], map_proposal_row)?;
-        let mut list = Vec::new();
-        for row in rows {
-            list.push(row?);
-        }
-        Ok(list)
+        list_proposals_on_conn(&conn, note_id, status_filter)
     }
 
     /// Strictly read-only lookup of a proposal's raw SQLite status string
@@ -1241,6 +1421,10 @@ impl VaultStore {
         if !prop_cols.contains("status") {
             return Ok(results);
         }
+        let note_cols = table_columns(&conn, "notes")?;
+        if !note_cols.contains("live") {
+            return Ok(results);
+        }
         let updated_expr = if prop_cols.contains("updated_at") && prop_cols.contains("dismissed_at") {
             "COALESCE(p.updated_at, p.dismissed_at, p.created)"
         } else if prop_cols.contains("dismissed_at") {
@@ -1251,18 +1435,33 @@ impl VaultStore {
 
         let now = Utc::now();
         let now_us = now.timestamp_micros();
+        let has_v2_live_until =
+            note_cols.contains("live_until") && note_cols.contains("live_until_us");
+        let (live_until_select, where_clause) = if has_v2_live_until {
+            (
+                "n.live_until",
+                "WHERE (n.live = 1 OR (n.live_until_us IS NOT NULL AND n.live_until_us > ?1))",
+            )
+        } else {
+            ("NULL", "WHERE n.live = 1")
+        };
         let sql = format!(
             "
             SELECT p.id, p.note_id, p.source, p.content, p.status, p.created, {updated_expr},
-                   n.live, n.live_until
+                   n.live, {live_until_select}
             FROM proposals p
             JOIN notes n ON n.id = p.note_id
-            WHERE (n.live = 1 OR (n.live_until_us IS NOT NULL AND n.live_until_us > ?1))
+            {where_clause}
             ORDER BY p.created DESC, p.id DESC
             "
         );
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params![now_us], |r| {
+        let query_params: &[&dyn rusqlite::ToSql] = if has_v2_live_until {
+            &[&now_us]
+        } else {
+            &[]
+        };
+        let rows = stmt.query_map(query_params, |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1310,6 +1509,9 @@ impl VaultStore {
                 let Ok(path) = self.note_path(&note_id) else {
                     return false;
                 };
+                if !path_matches_exact_filename(&path, &format!("{note_id}.md")) {
+                    return false;
+                }
                 let Ok(raw) = fs::read_to_string(&path) else {
                     return false;
                 };
@@ -1419,9 +1621,18 @@ impl VaultStore {
         let path = self.note_path(&proposal.note_id)?;
         let current = match self.refresh_note_in_tx(&tx, &proposal.note_id, &path)? {
             TxNoteState::Fresh(note) => note,
+            TxNoteState::MissingNoWrite => {
+                return Err(VaultError::NoteNotFound(proposal.note_id));
+            }
             TxNoteState::MissingCleaned => {
                 tx.commit()?;
                 return Err(VaultError::NoteNotFound(proposal.note_id));
+            }
+            TxNoteState::NotLiveNoWrite => {
+                return Err(VaultError::NoteNotLive(proposal.note_id));
+            }
+            TxNoteState::InvalidIdNoWrite(bad_id) => {
+                return Err(VaultError::InvalidId(bad_id));
             }
             TxNoteState::InvalidIdCleaned(bad_id) => {
                 tx.commit()?;
@@ -1523,16 +1734,28 @@ impl VaultStore {
         id: &str,
         path: &Path,
     ) -> VaultResult<TxNoteState> {
+        let expected_file_name = format!("{id}.md");
         match fs::metadata(path) {
             Ok(file_meta) if file_meta.is_file() => {
+                if !path_matches_exact_filename(path, &expected_file_name) {
+                    return Ok(TxNoteState::MissingNoWrite);
+                }
+
                 let (mtime_ns, size) = file_stat(&file_meta);
                 let raw = fs::read_to_string(path)?;
                 let content_sha256 = sha256_hex(raw.as_bytes());
                 let fallback_ts = file_modified_iso(path);
                 let (meta, body) = parse_markdown(&raw, id, &fallback_ts);
                 if meta.id != id || self.note_path(&meta.id).is_err() {
-                    delete_note_rows_in_tx(tx, id)?;
-                    return Ok(TxNoteState::InvalidIdCleaned(meta.id));
+                    // Check liveness BEFORE any SQLite mutation and NEVER leak `meta.id` in errors.
+                    if !meta.is_live_at(Utc::now()) {
+                        return Ok(TxNoteState::NotLiveNoWrite);
+                    }
+                    if has_stale_note_rows(tx, id)? {
+                        delete_note_rows_in_tx(tx, id)?;
+                        return Ok(TxNoteState::InvalidIdCleaned(id.to_string()));
+                    }
+                    return Ok(TxNoteState::InvalidIdNoWrite(id.to_string()));
                 }
 
                 let existing = query_note_with_stat(tx, id)?;
@@ -1581,8 +1804,12 @@ impl VaultStore {
                 }))
             }
             Ok(_) | Err(_) => {
-                delete_note_rows_in_tx(tx, id)?;
-                Ok(TxNoteState::MissingCleaned)
+                if has_stale_note_rows(tx, id)? {
+                    delete_note_rows_in_tx(tx, id)?;
+                    Ok(TxNoteState::MissingCleaned)
+                } else {
+                    Ok(TxNoteState::MissingNoWrite)
+                }
             }
         }
     }
@@ -1643,59 +1870,59 @@ impl VaultStore {
             file.sync_all()?;
         }
 
-        let mut last_err: Option<std::io::Error> = None;
-        for attempt in 0..8u64 {
-            match fs::rename(&tmp_path, path) {
-                Ok(()) => return Ok(()),
-                Err(err) => {
-                    let is_exists = err.kind() == std::io::ErrorKind::AlreadyExists
-                        || err.raw_os_error() == Some(183);
-                    let is_retryable = is_exists
-                        || matches!(
-                            err.kind(),
-                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
-                        )
-                        || matches!(err.raw_os_error(), Some(5) | Some(32));
-
-                    if !is_retryable {
-                        let _ = fs::remove_file(&tmp_path);
-                        return Err(err.into());
-                    }
-
-                    if is_exists && path.exists() {
-                        let bak_path = self.root.join(format!(
-                            ".{}.{}.{}.bak",
-                            id,
-                            std::process::id(),
-                            nonce
-                        ));
-                        if fs::rename(path, &bak_path).is_ok() {
-                            match fs::rename(&tmp_path, path) {
-                                Ok(()) => {
-                                    let _ = fs::remove_file(&bak_path);
-                                    return Ok(());
-                                }
-                                Err(err2) => {
-                                    let _ = fs::rename(&bak_path, path);
-                                    last_err = Some(err2);
-                                }
-                            }
-                        } else {
-                            last_err = Some(err);
+        #[cfg(windows)]
+        {
+            let mut last_err: Option<std::io::Error> = None;
+            for attempt in 0..5usize {
+                match move_file_replace_atomic(&tmp_path, path) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        let is_retryable = matches!(err.raw_os_error(), Some(32) | Some(5))
+                            || err.kind() == std::io::ErrorKind::PermissionDenied;
+                        if !is_retryable {
+                            let _ = fs::remove_file(&tmp_path);
+                            return Err(err.into());
                         }
-                    } else {
                         last_err = Some(err);
+                        if attempt + 1 < 5 {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
                     }
-
-                    std::thread::sleep(Duration::from_millis(5 * (attempt + 1)));
                 }
             }
+            let _ = fs::remove_file(&tmp_path);
+            Err(last_err
+                .unwrap_or_else(|| std::io::Error::other("MoveFileExW atomic rename failed"))
+                .into())
         }
 
-        let _ = fs::remove_file(&tmp_path);
-        Err(last_err
-            .unwrap_or_else(|| std::io::Error::other("atomic rename failed"))
-            .into())
+        #[cfg(not(windows))]
+        {
+            let mut last_err: Option<std::io::Error> = None;
+            for attempt in 0..5usize {
+                match fs::rename(&tmp_path, path) {
+                    Ok(()) => return Ok(()),
+                    Err(err) => {
+                        let is_retryable = matches!(
+                            err.kind(),
+                            std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::WouldBlock
+                        );
+                        if !is_retryable {
+                            let _ = fs::remove_file(&tmp_path);
+                            return Err(err.into());
+                        }
+                        last_err = Some(err);
+                        if attempt + 1 < 5 {
+                            std::thread::sleep(Duration::from_millis(15));
+                        }
+                    }
+                }
+            }
+            let _ = fs::remove_file(&tmp_path);
+            Err(last_err
+                .unwrap_or_else(|| std::io::Error::other("atomic rename failed"))
+                .into())
+        }
     }
 
     fn touch_proposal_stamp(&self) -> VaultResult<()> {
@@ -1708,6 +1935,89 @@ impl VaultStore {
             eprintln!("[engram-core] failed to atomically update {STAMP_FILE_NAME}: {err}");
         }
     }
+}
+
+#[cfg(windows)]
+fn move_file_replace_atomic(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe {
+        MoveFileExW(
+            src_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok != 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+fn list_proposals_on_conn(
+    conn: &Connection,
+    note_id: &str,
+    status_filter: Option<ProposalStatus>,
+) -> VaultResult<Vec<Proposal>> {
+    let status_str = status_filter.map(|s| s.as_str().to_string());
+    let mut stmt = conn.prepare(
+        "
+        SELECT id, note_id, source, kind, content, status, created
+        FROM proposals
+        WHERE note_id = ?1
+          AND (
+                (?2 IS NULL AND status IN ('pending', 'accepted', 'dismissed'))
+                OR status = ?2
+              )
+        ORDER BY created DESC
+        ",
+    )?;
+    let rows = stmt.query_map(params![note_id, status_str], map_proposal_row)?;
+    let mut list = Vec::new();
+    for row in rows {
+        list.push(row?);
+    }
+    Ok(list)
+}
+
+/// Verify exact case-sensitive on-disk filename match via canonical path resolution.
+/// Prevents NTFS case-insensitive lookups from matching `SecretRoadmap.md` via `"secretroadmap"`.
+fn path_matches_exact_filename(path: &Path, expected_file_name: &str) -> bool {
+    let Ok(canonical) = fs::canonicalize(path) else {
+        return false;
+    };
+    canonical.file_name() == Some(OsStr::new(expected_file_name))
+}
+
+fn has_stale_note_rows(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM notes WHERE id = ?1 UNION ALL SELECT 1 FROM proposals WHERE note_id = ?1 LIMIT 1",
+            params![id],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
 }
 
 fn delete_note_rows_in_tx(tx: &rusqlite::Transaction<'_>, id: &str) -> rusqlite::Result<()> {
@@ -3444,5 +3754,451 @@ mod tests {
             before_wal, after_wal,
             "read-only ref-tag status lookup must not write to SQLite WAL"
         );
+    }
+
+    #[test]
+    fn engram_b1_ntfs_case_mismatch_frontmatter_id_oracle_and_phantom_rows() {
+        let dir = TempDir::new().unwrap();
+        let store = VaultStore::open(dir.path()).unwrap();
+
+        fs::write(
+            dir.path().join("SecretRoadmap.md"),
+            "---\nid: SecretRoadmap\nlive: false\n---\n\n# Secret Roadmap\n\nTOP_SECRET_ROADMAP\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("NoIdLive.md"),
+            "---\nlive: true\n---\n\n# NoId Live Note\n\nVisible body content.\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("CopiedSecret.md"),
+            "---\nid: OriginalSecretId\nlive: false\n---\n\n# Copied Secret\n\nSECRET_COPY\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("CopiedLive.md"),
+            "---\nid: OriginalLiveId\nlive: true\n---\n\n# Copied Live\n\nLIVE_COPY\n",
+        )
+        .unwrap();
+
+        store.sync_from_disk().unwrap();
+
+        let query_ids = |table: &str| -> Vec<String> {
+            let conn = store.connect().unwrap();
+            let mut stmt = conn
+                .prepare(&format!("SELECT id FROM {table} ORDER BY id ASC"))
+                .unwrap();
+            stmt.query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect()
+        };
+
+        let expected_ids = vec!["NoIdLive".to_string(), "SecretRoadmap".to_string()];
+        assert_eq!(query_ids("notes"), expected_ids);
+        assert_eq!(query_ids("notes_fts"), expected_ids);
+
+        // Snapshot DB change counter + WAL bytes BEFORE adversarial queries.
+        let db_path = dir.path().join(INDEX_DB_NAME);
+        let wal_path = dir.path().join(format!("{INDEX_DB_NAME}-wal"));
+        let before_cc = fs::read(&db_path).unwrap()[24..28].to_vec();
+        let before_wal = fs::read(&wal_path).unwrap_or_default();
+
+        // 1. Case-mismatched private note ("secretroadmap") -> NoteNotFound, zero leak, zero SQLite mutation.
+        let err_sr = store.get_note("secretroadmap").unwrap_err();
+        assert!(matches!(err_sr, VaultError::NoteNotFound(_)));
+        assert!(!err_sr.to_string().contains("SecretRoadmap"));
+        assert!(matches!(
+            store.add_proposal("secretroadmap", "Agent", ProposalKind::Insight, "Probe"),
+            Err(VaultError::NoteNotFound(_))
+        ));
+        assert!(matches!(
+            store.update_note(
+                "secretroadmap",
+                UpdateNotePatch {
+                    live: Some(true),
+                    ..Default::default()
+                }
+            ),
+            Err(VaultError::NoteNotFound(_))
+        ));
+
+        // 2. Case-mismatched omitted-id Live note ("noidlive") -> NoteNotFound, ZERO phantom row pollution.
+        let err_nl = store.get_note("noidlive").unwrap_err();
+        assert!(matches!(err_nl, VaultError::NoteNotFound(_)));
+        assert!(matches!(
+            store.add_proposal("noidlive", "Agent", ProposalKind::Insight, "Phantom"),
+            Err(VaultError::NoteNotFound(_))
+        ));
+
+        // 3. Mismatched frontmatter ID on Private note ("CopiedSecret") -> NoteNotLive, zero meta.id leak, zero SQLite mutation.
+        let err_cs = store.get_note("CopiedSecret").unwrap_err();
+        assert!(matches!(err_cs, VaultError::NoteNotLive(_)));
+        assert!(
+            !err_cs.to_string().contains("OriginalSecretId"),
+            "error leaked frontmatter meta.id: {err_cs}"
+        );
+        let err_cs_prop = store
+            .add_proposal("CopiedSecret", "Agent", ProposalKind::Insight, "Probe")
+            .unwrap_err();
+        assert!(matches!(err_cs_prop, VaultError::NoteNotLive(_)));
+        assert!(!err_cs_prop.to_string().contains("OriginalSecretId"));
+
+        // 4. Mismatched frontmatter ID on Live note ("CopiedLive") -> InvalidId, never leaks meta.id.
+        let err_cl = store.get_note("CopiedLive").unwrap_err();
+        assert!(matches!(err_cl, VaultError::InvalidId(_)));
+        assert!(
+            !err_cl.to_string().contains("OriginalLiveId"),
+            "error leaked frontmatter meta.id: {err_cl}"
+        );
+
+        // Verify ZERO SQLite mutations & ZERO phantom rows in notes / notes_fts.
+        let after_cc = fs::read(&db_path).unwrap()[24..28].to_vec();
+        let after_wal = fs::read(&wal_path).unwrap_or_default();
+        assert_eq!(
+            before_cc, after_cc,
+            "case-mismatched / mismatched-frontmatter probes must not write to .index.db"
+        );
+        assert_eq!(
+            before_wal, after_wal,
+            "case-mismatched / mismatched-frontmatter probes must not write to .index.db-wal"
+        );
+        assert_eq!(query_ids("notes"), expected_ids);
+        assert_eq!(query_ids("notes_fts"), expected_ids);
+
+        // 5. Hard-negative: exact-case Live note works, path-traversal IDs rejected, case-mismatched delete preserves file.
+        let valid = store.get_note("NoIdLive").unwrap();
+        assert_eq!(valid.id, "NoIdLive");
+        assert!(valid.is_live_now());
+        let prop = store
+            .add_proposal("NoIdLive", "Agent", ProposalKind::Insight, "Valid exact-case")
+            .unwrap();
+        assert_eq!(prop.note_id, "NoIdLive");
+
+        for bad_id in ["../evil", "", "sub/note", "bad id"] {
+            assert!(
+                matches!(store.get_note(bad_id), Err(VaultError::InvalidId(_))),
+                "syntactically invalid ID {bad_id:?} must be rejected"
+            );
+            assert!(
+                matches!(
+                    store.add_proposal(bad_id, "Agent", ProposalKind::Insight, "Nope"),
+                    Err(VaultError::InvalidId(_))
+                ),
+                "syntactically invalid ID {bad_id:?} must be rejected in add_proposal"
+            );
+        }
+
+        // Case-mismatched delete_note must NOT unlink SecretRoadmap.md on NTFS.
+        store.delete_note("secretroadmap").unwrap();
+        assert!(
+            dir.path().join("SecretRoadmap.md").is_file(),
+            "case-mismatched delete_note must never delete SecretRoadmap.md"
+        );
+    }
+
+    #[test]
+    fn engram_b3_lookup_live_ref_tag_statuses_legacy_v1_and_v2_live_until_hard_negative() {
+        // 1. Legacy v1 .index.db without live_until / live_until_us / updated_at / dismissed_at columns.
+        let v1_dir = TempDir::new().unwrap();
+        let v1_db = v1_dir.path().join(INDEX_DB_NAME);
+        fs::write(
+            v1_dir.path().join("v1_live.md"),
+            "---\nid: v1_live\nlive: true\n---\n\n# V1 Live\n\nBody.\n",
+        )
+        .unwrap();
+        fs::write(
+            v1_dir.path().join("v1_priv.md"),
+            "---\nid: v1_priv\nlive: false\n---\n\n# V1 Private\n\nSecret.\n",
+        )
+        .unwrap();
+        {
+            let conn = Connection::open(&v1_db).unwrap();
+            conn.execute_batch(
+                "
+                CREATE TABLE notes (
+                    id TEXT PRIMARY KEY,
+                    title TEXT NOT NULL,
+                    preview TEXT NOT NULL,
+                    body TEXT NOT NULL,
+                    live INTEGER NOT NULL DEFAULT 1,
+                    workspace TEXT,
+                    pinned INTEGER NOT NULL DEFAULT 0,
+                    created TEXT NOT NULL,
+                    updated TEXT NOT NULL,
+                    file_path TEXT NOT NULL
+                );
+                CREATE VIRTUAL TABLE notes_fts USING fts5(
+                    id UNINDEXED, title, body, workspace, tokenize = 'unicode61'
+                );
+                CREATE TABLE proposals (
+                    id TEXT PRIMARY KEY,
+                    note_id TEXT NOT NULL,
+                    source TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'insight',
+                    content TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created TEXT NOT NULL
+                );
+                INSERT INTO notes (id, title, preview, body, live, workspace, pinned, created, updated, file_path)
+                VALUES
+                    ('v1_live', 'V1 Live', 'Body.', '# V1 Live\n\nBody.\n', 1, 'Research', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'v1_live.md'),
+                    ('v1_priv', 'V1 Private', 'Secret.', '# V1 Private\n\nSecret.\n', 0, 'Private', 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'v1_priv.md');
+                INSERT INTO proposals (id, note_id, source, kind, content, status, created)
+                VALUES
+                    ('p_v1_live', 'v1_live', 'Radar', 'insight', 'Legacy item [ref:v1_ok]', 'pending', '2026-01-02T00:00:00Z'),
+                    ('p_v1_priv', 'v1_priv', 'Radar', 'insight', 'Private item [ref:v1_secret]', 'pending', '2026-01-02T00:00:00Z');
+                ",
+            )
+            .unwrap();
+        }
+
+        let before_cc = fs::read(&v1_db).unwrap()[24..28].to_vec();
+        let ro_v1 = VaultStore::open_readonly(v1_dir.path());
+        let v1_map = ro_v1
+            .lookup_live_ref_tag_statuses(&[
+                "v1_ok".into(),
+                "v1_secret".into(),
+                "v1_missing".into(),
+            ])
+            .unwrap();
+        assert_eq!(v1_map["v1_ok"].status, "pending");
+        assert_eq!(v1_map["v1_ok"].proposal_id.as_deref(), Some("p_v1_live"));
+        assert_eq!(
+            v1_map["v1_ok"].updated_at.as_deref(),
+            Some("2026-01-02T00:00:00Z")
+        );
+        assert_eq!(v1_map["v1_secret"], v1_map["v1_missing"]);
+        assert_eq!(v1_map["v1_missing"].status, "not_found");
+        let after_cc = fs::read(&v1_db).unwrap()[24..28].to_vec();
+        assert_eq!(
+            before_cc, after_cc,
+            "legacy v1 read-only ref-tag lookup must perform 0 DB writes"
+        );
+
+        // 2. Hard-negative on v2 .index.db: live_until_us > now STILL works for active ephemeral
+        //    notes and STILL rejects expired ephemeral notes.
+        let v2_dir = TempDir::new().unwrap();
+        let v2_store = VaultStore::open(v2_dir.path()).unwrap();
+
+        let active_eph = v2_store
+            .create_note(Some("# Active Eph\n\nBody.".into()), None, false)
+            .unwrap();
+        v2_store
+            .update_note(
+                &active_eph.id,
+                UpdateNotePatch {
+                    live: Some(false),
+                    live_until: Some(Some((Utc::now() + ChronoDuration::minutes(20)).to_rfc3339())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let p_active = v2_store
+            .add_proposal(
+                &active_eph.id,
+                "Radar",
+                ProposalKind::Insight,
+                "Active ephemeral [ref:v2_eph_active]",
+            )
+            .unwrap();
+
+        let expired_eph = v2_store
+            .create_note(Some("# Expired Eph\n\nBody.".into()), None, true)
+            .unwrap();
+        v2_store
+            .add_proposal(
+                &expired_eph.id,
+                "Radar",
+                ProposalKind::Insight,
+                "Expired ephemeral [ref:v2_eph_expired]",
+            )
+            .unwrap();
+        v2_store
+            .update_note(
+                &expired_eph.id,
+                UpdateNotePatch {
+                    live: Some(false),
+                    live_until: Some(Some((Utc::now() - ChronoDuration::minutes(5)).to_rfc3339())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let ro_v2 = VaultStore::open_readonly(v2_dir.path());
+        let v2_map = ro_v2
+            .lookup_live_ref_tag_statuses(&[
+                "v2_eph_active".into(),
+                "v2_eph_expired".into(),
+                "v2_missing".into(),
+            ])
+            .unwrap();
+        assert_eq!(v2_map["v2_eph_active"].status, "pending");
+        assert_eq!(
+            v2_map["v2_eph_active"].proposal_id.as_deref(),
+            Some(p_active.id.as_str())
+        );
+        assert_eq!(v2_map["v2_eph_expired"], v2_map["v2_missing"]);
+        assert_eq!(v2_map["v2_missing"].status, "not_found");
+    }
+
+    #[test]
+    fn wave9a2_readonly_list_live_zero_writes_and_wall5() {
+        let dir = TempDir::new().unwrap();
+        // Brand-new vault dir with ONLY .md files and NO .index.db: must perform 0 writes and create 0 DB files.
+        fs::write(
+            dir.path().join("live-persist.md"),
+            "---\nid: live-persist\nlive: true\nworkspace: Research\npinned: true\ncreated: \"2026-12-10T00:00:00Z\"\nupdated: \"2026-12-14T00:00:00Z\"\n---\n\n# Live Persist\n\nVisible content.\n",
+        )
+        .unwrap();
+        let future_until = (Utc::now() + ChronoDuration::hours(2)).to_rfc3339();
+        fs::write(
+            dir.path().join("live-ephemeral.md"),
+            format!(
+                "---\nid: live-ephemeral\nlive: false\nlive_until: \"{future_until}\"\nworkspace: General\npinned: false\ncreated: \"2026-12-10T00:00:00Z\"\nupdated: \"2026-12-14T01:00:00Z\"\n---\n\n# Live Ephemeral\n\nEphemeral active.\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("private-secret.md"),
+            "---\nid: private-secret\nlive: false\nworkspace: Research\npinned: true\n---\n\n# Secret\n\nPRIVATE_999\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("expired-secret.md"),
+            "---\nid: expired-secret\nlive: false\nlive_until: \"2020-01-01T00:00:00Z\"\nworkspace: Research\n---\n\n# Expired\n\nEXPIRED_888\n",
+        )
+        .unwrap();
+
+        let missing_dir = dir.path().join("does-not-exist-subdir");
+        let ro_missing = VaultStore::open_readonly(&missing_dir);
+        assert!(ro_missing.list_live_full_notes_readonly(None).unwrap().is_empty());
+        assert!(!missing_dir.exists(), "open_readonly + list_live must never create dirs");
+
+        let ro = VaultStore::open_readonly(dir.path());
+        let notes = ro.list_live_full_notes_readonly(None).unwrap();
+        let ids: Vec<&str> = notes.iter().map(|n| n.id.as_str()).collect();
+        assert_eq!(ids, vec!["live-persist", "live-ephemeral"]);
+        assert!(!dir.path().join(INDEX_DB_NAME).exists(), "must not create .index.db");
+
+        let filtered = ro.list_live_full_notes_readonly(Some("research")).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].id, "live-persist");
+    }
+
+    #[test]
+    fn wave9a2_single_tx_live_note_with_proposals_and_movefileexw_concurrent_reads() {
+        let dir = TempDir::new().unwrap();
+        let store = VaultStore::open(dir.path()).unwrap();
+        let live = store
+            .create_note(Some("# Live Snap\n\nInitial body.".into()), Some("Research".into()), true)
+            .unwrap();
+        let prop = store
+            .add_proposal(&live.id, "Mesh", ProposalKind::Insight, "Check invariant [ref:snap_1]")
+            .unwrap();
+
+        // 1. Single-tx read returns Live note + proposals atomically
+        let (note, props) = store
+            .get_live_note_with_proposals(&live.id, Some(ProposalStatus::Pending))
+            .unwrap();
+        assert_eq!(note.id, live.id);
+        assert_eq!(props.len(), 1);
+        assert_eq!(props[0].id, prop.id);
+
+        // 2. Flip note to Local directly on disk -> single-tx check immediately rejects (Wall 5)
+        let note_path = store.note_path(&live.id).unwrap();
+        let flipped_md = format!(
+            "---\nid: {}\nlive: false\npinned: false\ncreated: \"{}\"\nupdated: \"{}\"\n---\n\n# Live Snap\n\nNOW_PRIVATE\n",
+            live.id, live.created, live.updated
+        );
+        fs::write(&note_path, flipped_md).unwrap();
+        assert!(matches!(
+            store.get_live_note_with_proposals(&live.id, None),
+            Err(VaultError::NoteNotLive(_))
+        ));
+
+        // 3a. MoveFileExW bounded sharing-violation retry (5 x 15ms) succeeds when a transient FILE_SHARE_READ lock clears (~30ms)
+        let target = store
+            .create_note(Some("# Atomic Target\n\nv0".into()), None, true)
+            .unwrap();
+        let target_path = store.note_path(&target.id).unwrap();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_SHARE_READ: u32 = 0x1;
+            let locked_handle = OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_READ)
+                .open(&target_path)
+                .unwrap();
+            let releaser = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                drop(locked_handle);
+            });
+            store
+                .update_note(
+                    &target.id,
+                    UpdateNotePatch {
+                        body: Some("# Atomic Target\n\nAfter transient lock\n".into()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+            releaser.join().unwrap();
+            assert!(store
+                .get_note(&target.id)
+                .unwrap()
+                .body
+                .contains("After transient lock"));
+        }
+
+        // 3b. MoveFileExW atomic write succeeds with zero missing-file gap under concurrent readers
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop_r = stop.clone();
+        let path_r = target_path.clone();
+        let reader = std::thread::spawn(move || {
+            let mut reads = 0usize;
+            while !stop_r.load(std::sync::atomic::Ordering::Relaxed) {
+                match fs::read_to_string(&path_r) {
+                    Ok(s) => {
+                        assert!(
+                            s.contains("# Atomic Target"),
+                            "concurrent reader observed torn content: {s}"
+                        );
+                        reads += 1;
+                    }
+                    Err(e) => {
+                        assert_ne!(
+                            e.kind(),
+                            std::io::ErrorKind::NotFound,
+                            "MoveFileExW must never expose a missing-file gap"
+                        );
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            reads
+        });
+
+        let mut write_err = None;
+        for i in 1..=25 {
+            if let Err(e) = store.update_note(
+                &target.id,
+                UpdateNotePatch {
+                    body: Some(format!("# Atomic Target\n\nRevision v{i}\n")),
+                    ..Default::default()
+                },
+            ) {
+                write_err = Some(e);
+                break;
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let reads = reader.join().unwrap();
+        assert!(write_err.is_none(), "atomic update failed: {write_err:?}");
+        assert!(reads > 0, "reader should observe atomic updates");
+        let final_note = store.get_note(&target.id).unwrap();
+        assert!(final_note.body.contains("Revision v25"));
     }
 }

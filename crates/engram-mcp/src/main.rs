@@ -10,6 +10,10 @@ const DEFAULT_PROTOCOL_VERSION: &str = "2025-03-26";
 const SERVER_NAME: &str = "engram";
 const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_INLINE_BYTES: usize = 8_800;
+const MAX_NOTE_WORKSPACE_JSON_BYTES: usize = 256;
+const MAX_NOTE_TITLE_JSON_BYTES: usize = 512;
+const MAX_NOTE_FILE_PATH_JSON_BYTES: usize = 512;
+const MAX_NOTE_TIMESTAMP_JSON_BYTES: usize = 128;
 const MAX_SEARCH_LIMIT: usize = 50;
 const MAX_LIST_LIMIT: usize = 50;
 const MAX_PROPOSALS_IN_READ_BYTES: usize = 2_400;
@@ -55,13 +59,19 @@ fn main() {
 
     let vault_dir = parse_vault_dir_from_slice(&cli_args);
     let is_cli = cli_args.iter().any(|a| a == "--cli");
-    if is_cli && is_cli_readonly_status(&cli_args) {
-        let ro_store = match vault_dir {
-            Some(path) => VaultStore::open_readonly(path),
-            None => VaultStore::open_default_readonly(),
-        };
-        let code = run_cli_mode(&ro_store, &cli_args);
-        std::process::exit(code);
+    if is_cli {
+        if let Err(err) = parse_cli_args(&cli_args) {
+            eprintln!("[engram-mcp --cli] {err}");
+            std::process::exit(2);
+        }
+        if is_cli_readonly_command(&cli_args) {
+            let ro_store = match vault_dir {
+                Some(path) => VaultStore::open_readonly(path),
+                None => VaultStore::open_default_readonly(),
+            };
+            let code = run_cli_mode(&ro_store, &cli_args);
+            std::process::exit(code);
+        }
     }
 
     let store = match vault_dir {
@@ -191,6 +201,12 @@ fn execute_cli_propose(
                 "reason": "note_not_found_or_not_live",
                 "note_id": nid
             })),
+            Err(VaultError::InvalidId(_)) if store.note_path(nid).is_ok() => Ok(json!({
+                "queued": false,
+                "skipped": true,
+                "reason": "note_not_found_or_not_live",
+                "note_id": nid
+            })),
             Err(e) => Err(format!("add_proposal failed: {e}")),
         };
     }
@@ -222,6 +238,10 @@ fn execute_cli_propose(
                 // Candidate transitioned to Local or was deleted concurrently; try next Live note.
                 continue;
             }
+            Err(VaultError::InvalidId(_)) if store.note_path(&candidate.id).is_ok() => {
+                // Candidate's frontmatter ID diverged concurrently; try next Live note.
+                continue;
+            }
             Err(e) => return Err(format!("add_proposal failed: {e}")),
         }
     }
@@ -234,22 +254,139 @@ fn execute_cli_propose(
     }))
 }
 
-fn is_cli_readonly_status(args: &[String]) -> bool {
+#[derive(Debug, Default)]
+struct ParsedCliArgs {
+    subcmd: String,
+    workspace: Option<String>,
+    note_id: Option<String>,
+    kind: String,
+    author: String,
+    content: String,
+    ref_tags: Vec<String>,
+    include_body: bool,
+}
+
+fn parse_cli_args(args: &[String]) -> Result<ParsedCliArgs, String> {
+    let mut parsed = ParsedCliArgs {
+        kind: "insight".to_string(),
+        author: "Connectome".to_string(),
+        ..Default::default()
+    };
+
     let mut i = 0usize;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
             "--cli" => {}
-            "--vault" | "--workspace" | "--note-id" | "--kind" | "--author" | "--content"
-            | "--ref-tags" | "--ref-tag" => {
+            "--vault" => {
                 i += 1;
+                if args.get(i).is_none() {
+                    return Err("Missing value for flag '--vault'".to_string());
+                }
             }
-            _ if a.starts_with('-') => {}
-            other => return other.eq_ignore_ascii_case("status"),
+            _ if a.starts_with("--vault=") => {}
+            "--workspace" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err("Missing value for flag '--workspace'".to_string());
+                };
+                parsed.workspace = Some(v.clone());
+            }
+            _ if a.starts_with("--workspace=") => {
+                parsed.workspace = Some(a.trim_start_matches("--workspace=").to_string());
+            }
+            "--note-id" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err("Missing value for flag '--note-id'".to_string());
+                };
+                parsed.note_id = Some(v.clone());
+            }
+            _ if a.starts_with("--note-id=") => {
+                parsed.note_id = Some(a.trim_start_matches("--note-id=").to_string());
+            }
+            "--kind" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err("Missing value for flag '--kind'".to_string());
+                };
+                parsed.kind = v.clone();
+            }
+            _ if a.starts_with("--kind=") => {
+                parsed.kind = a.trim_start_matches("--kind=").to_string();
+            }
+            "--author" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err("Missing value for flag '--author'".to_string());
+                };
+                parsed.author = v.clone();
+            }
+            _ if a.starts_with("--author=") => {
+                parsed.author = a.trim_start_matches("--author=").to_string();
+            }
+            "--content" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err("Missing value for flag '--content'".to_string());
+                };
+                parsed.content = v.clone();
+            }
+            _ if a.starts_with("--content=") => {
+                parsed.content = a.trim_start_matches("--content=").to_string();
+            }
+            "--ref-tags" | "--ref-tag" => {
+                i += 1;
+                let Some(v) = args.get(i) else {
+                    return Err(format!("Missing value for flag '{a}'"));
+                };
+                push_ref_tags_csv(&mut parsed.ref_tags, v);
+            }
+            _ if a.starts_with("--ref-tags=") => {
+                push_ref_tags_csv(&mut parsed.ref_tags, a.trim_start_matches("--ref-tags="));
+            }
+            _ if a.starts_with("--ref-tag=") => {
+                push_ref_tags_csv(&mut parsed.ref_tags, a.trim_start_matches("--ref-tag="));
+            }
+            "--include-body" => {
+                parsed.include_body = true;
+            }
+            _ if a.starts_with("--include-body=") => {
+                let raw = a.trim_start_matches("--include-body=").trim();
+                match raw.to_ascii_lowercase().as_str() {
+                    "true" | "1" | "yes" => parsed.include_body = true,
+                    "false" | "0" | "no" => parsed.include_body = false,
+                    _ => {
+                        return Err(format!(
+                            "Invalid value '{raw}' for flag '--include-body' (expected true|false|1|0)"
+                        ));
+                    }
+                }
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("Unknown CLI flag '{other}'"));
+            }
+            other if parsed.subcmd.is_empty() => {
+                parsed.subcmd = other.to_ascii_lowercase();
+            }
+            extra => {
+                return Err(format!("Unexpected positional CLI argument '{extra}'"));
+            }
         }
         i += 1;
     }
-    false
+
+    Ok(parsed)
+}
+
+fn is_cli_readonly_command(args: &[String]) -> bool {
+    match parse_cli_args(args) {
+        Ok(parsed) => matches!(
+            parsed.subcmd.as_str(),
+            "status" | "list-live" | "list_live" | "doctor"
+        ),
+        Err(_) => false,
+    }
 }
 
 fn push_ref_tags_csv(dest: &mut Vec<String>, raw: &str) {
@@ -276,9 +413,10 @@ fn execute_cli_status(store: &VaultStore, ref_tags: &[String]) -> Result<Value, 
 }
 
 /// Authoritative Wall-5 CLI listing of active Live notes (`engram-mcp --cli list-live`).
-/// Delegates strictly to `VaultStore::list_live_full_notes` (`Note::is_live_now()`),
-/// excluding Private (`live: false`) and expired `live_until` notes with zero existence
-/// leakage and capping per-note `--include-body` payloads at 32 KiB UTF-8.
+/// Delegates strictly to `VaultStore::list_live_full_notes_readonly` (`Note::is_live_now()`),
+/// performing 0 writes, 0 WAL mutations, and 0 directory creations while excluding Private
+/// (`live: false`) and expired `live_until` notes with zero existence leakage and capping
+/// per-note `--include-body` payloads at 32 KiB UTF-8.
 fn execute_cli_list_live(
     store: &VaultStore,
     workspace: Option<&str>,
@@ -286,8 +424,8 @@ fn execute_cli_list_live(
 ) -> Result<Value, String> {
     let ws_filter = workspace.map(str::trim).filter(|s| !s.is_empty());
     let live_notes = store
-        .list_live_full_notes(ws_filter)
-        .map_err(|e| format!("list_live_full_notes failed: {e}"))?;
+        .list_live_full_notes_readonly(ws_filter)
+        .map_err(|e| format!("list_live_full_notes_readonly failed: {e}"))?;
 
     let mut notes_json: Vec<Value> = Vec::with_capacity(live_notes.len());
     for note in live_notes {
@@ -336,6 +474,7 @@ fn execute_cli_list_live(
 
     Ok(json!({
         "ok": true,
+        "readonly": true,
         "vault": store.root().to_string_lossy(),
         "count": notes_json.len(),
         "notes": notes_json,
@@ -343,100 +482,19 @@ fn execute_cli_list_live(
 }
 
 fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
-    let mut subcmd = String::new();
-    let mut workspace: Option<String> = None;
-    let mut note_id: Option<String> = None;
-    let mut kind = "insight".to_string();
-    let mut author = "Connectome".to_string();
-    let mut content = String::new();
-    let mut ref_tags: Vec<String> = Vec::new();
-    let mut include_body = false;
-
-    let mut i = 0usize;
-    while i < args.len() {
-        let a = args[i].as_str();
-        match a {
-            "--cli" => {}
-            "--vault" => {
-                i += 1;
-            }
-            _ if a.starts_with("--vault=") => {}
-            "--workspace" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    workspace = Some(v.clone());
-                }
-            }
-            _ if a.starts_with("--workspace=") => {
-                workspace = Some(a.trim_start_matches("--workspace=").to_string());
-            }
-            "--note-id" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    note_id = Some(v.clone());
-                }
-            }
-            _ if a.starts_with("--note-id=") => {
-                note_id = Some(a.trim_start_matches("--note-id=").to_string());
-            }
-            "--kind" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    kind = v.clone();
-                }
-            }
-            _ if a.starts_with("--kind=") => {
-                kind = a.trim_start_matches("--kind=").to_string();
-            }
-            "--author" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    author = v.clone();
-                }
-            }
-            _ if a.starts_with("--author=") => {
-                author = a.trim_start_matches("--author=").to_string();
-            }
-            "--content" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    content = v.clone();
-                }
-            }
-            _ if a.starts_with("--content=") => {
-                content = a.trim_start_matches("--content=").to_string();
-            }
-            "--ref-tags" | "--ref-tag" => {
-                i += 1;
-                if let Some(v) = args.get(i) {
-                    push_ref_tags_csv(&mut ref_tags, v);
-                }
-            }
-            _ if a.starts_with("--ref-tags=") => {
-                push_ref_tags_csv(&mut ref_tags, a.trim_start_matches("--ref-tags="));
-            }
-            _ if a.starts_with("--ref-tag=") => {
-                push_ref_tags_csv(&mut ref_tags, a.trim_start_matches("--ref-tag="));
-            }
-            "--include-body" => {
-                include_body = true;
-            }
-            _ if a.starts_with("--include-body=") => {
-                let raw = a.trim_start_matches("--include-body=").trim();
-                include_body = !matches!(raw.to_ascii_lowercase().as_str(), "false" | "0" | "no");
-            }
-            other if !other.starts_with('-') && subcmd.is_empty() => {
-                subcmd = other.to_ascii_lowercase();
-            }
-            _ => {}
+    let parsed = match parse_cli_args(args) {
+        Ok(p) => p,
+        Err(err) => {
+            eprintln!("[engram-mcp --cli] {err}");
+            return 2;
         }
-        i += 1;
-    }
+    };
 
-    match subcmd.as_str() {
+    match parsed.subcmd.as_str() {
         "doctor" => {
             let info = json!({
                 "ok": true,
+                "readonly": true,
                 "name": format!("{SERVER_NAME}-mcp"),
                 "version": SERVER_VERSION,
                 "protocolVersion": DEFAULT_PROTOCOL_VERSION,
@@ -446,7 +504,7 @@ fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
             0
         }
         "list-live" | "list_live" => {
-            match execute_cli_list_live(store, workspace.as_deref(), include_body) {
+            match execute_cli_list_live(store, parsed.workspace.as_deref(), parsed.include_body) {
                 Ok(val) => {
                     println!("{}", serialize_compact(&val));
                     0
@@ -457,7 +515,7 @@ fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
                 }
             }
         }
-        "status" => match execute_cli_status(store, &ref_tags) {
+        "status" => match execute_cli_status(store, &parsed.ref_tags) {
             Ok(val) => {
                 println!("{}", serialize_compact(&val));
                 0
@@ -469,11 +527,11 @@ fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
         },
         "propose" => match execute_cli_propose(
             store,
-            workspace.as_deref(),
-            note_id.as_deref(),
-            &kind,
-            &author,
-            &content,
+            parsed.workspace.as_deref(),
+            parsed.note_id.as_deref(),
+            &parsed.kind,
+            &parsed.author,
+            &parsed.content,
         ) {
             Ok(val) => {
                 println!("{}", serialize_compact(&val));
@@ -1185,17 +1243,18 @@ fn handle_tools_call(store: &VaultStore, params: &Value) -> Result<Value, (i64, 
                 .and_then(Value::as_u64)
                 .map(|v| (v as usize).clamp(256, 8_000));
 
-            // Wall 5 hard privacy: strictly require active Live status with zero existence oracle.
-            let note = match store.get_note(note_id) {
-                Ok(n) if n.is_live_now() => n,
-                Ok(_) | Err(VaultError::NoteNotFound(_)) | Err(VaultError::NoteNotLive(_)) => {
-                    return Ok(tool_error(WALL5_NOT_LIVE_ERR));
-                }
-                Err(e) => return Err((-32000, e.to_string())),
-            };
-            let proposals = store
-                .list_proposals(&note.id, Some(ProposalStatus::Pending))
-                .map_err(|e| (-32000, e.to_string()))?;
+            // Wall 5 hard privacy: single-connection, single-transaction snapshot closes Live->Local TOCTOU.
+            let (note, proposals) =
+                match store.get_live_note_with_proposals(note_id, Some(ProposalStatus::Pending)) {
+                    Ok((n, p)) if n.is_live_now() => (n, p),
+                    Ok(_) | Err(VaultError::NoteNotFound(_)) | Err(VaultError::NoteNotLive(_)) => {
+                        return Ok(tool_error(WALL5_NOT_LIVE_ERR));
+                    }
+                    Err(VaultError::InvalidId(_)) if store.note_path(note_id).is_ok() => {
+                        return Ok(tool_error(WALL5_NOT_LIVE_ERR));
+                    }
+                    Err(e) => return Err((-32000, e.to_string())),
+                };
             pack_read_response(note, proposals, offset, max_bytes)
         }
         "engram_propose_block" => {
@@ -1237,6 +1296,9 @@ fn handle_tools_call(store: &VaultStore, params: &Value) -> Result<Value, (i64, 
                 Err(VaultError::NoteNotLive(_)) | Err(VaultError::NoteNotFound(_)) => {
                     return Ok(tool_error(WALL5_NOT_LIVE_ERR));
                 }
+                Err(VaultError::InvalidId(_)) if store.note_path(note_id).is_ok() => {
+                    return Ok(tool_error(WALL5_NOT_LIVE_ERR));
+                }
                 Err(VaultError::InvalidProposal(msg)) => return Ok(tool_error(&msg)),
                 Err(err) => return Err((-32000, err.to_string())),
             };
@@ -1274,18 +1336,17 @@ fn handle_tools_call(store: &VaultStore, params: &Value) -> Result<Value, (i64, 
                 .unwrap_or(MAX_LIST_LIMIT as u64) as usize)
                 .clamp(1, MAX_LIST_LIMIT);
 
-            // Wall 5 hard privacy: verify target note is currently Live with zero existence oracle.
-            let _note = match store.get_note(note_id) {
-                Ok(n) if n.is_live_now() => n,
+            // Wall 5 hard privacy: single-connection, single-transaction snapshot closes Live->Local TOCTOU.
+            let (_note, proposals) = match store.get_live_note_with_proposals(note_id, status) {
+                Ok((n, p)) if n.is_live_now() => (n, p),
                 Ok(_) | Err(VaultError::NoteNotFound(_)) | Err(VaultError::NoteNotLive(_)) => {
+                    return Ok(tool_error(WALL5_NOT_LIVE_ERR));
+                }
+                Err(VaultError::InvalidId(_)) if store.note_path(note_id).is_ok() => {
                     return Ok(tool_error(WALL5_NOT_LIVE_ERR));
                 }
                 Err(e) => return Err((-32000, e.to_string())),
             };
-
-            let proposals = store
-                .list_proposals(note_id, status)
-                .map_err(|e| (-32000, e.to_string()))?;
             pack_proposals_page(note_id, proposals, offset, limit)
         }
         other => return Err((-32602, format!("Unknown tool: {other}"))),
@@ -1344,6 +1405,9 @@ fn handle_open_pane(store: &VaultStore, args: &Value) -> Result<Value, (i64, Str
         match store.get_note(nid) {
             Ok(note) if note.is_live_now() => Some(note.id),
             Ok(_) | Err(VaultError::NoteNotFound(_)) | Err(VaultError::NoteNotLive(_)) => {
+                return Ok(tool_error(WALL5_NOT_LIVE_ERR));
+            }
+            Err(VaultError::InvalidId(_)) if store.note_path(nid).is_ok() => {
                 return Ok(tool_error(WALL5_NOT_LIVE_ERR));
             }
             Err(e) => return Err((-32000, e.to_string())),
@@ -2169,6 +2233,9 @@ fn handle_resources_read(store: &VaultStore, params: &Value) -> Result<Value, (i
             Ok(_) | Err(VaultError::NoteNotFound(_)) | Err(VaultError::NoteNotLive(_)) => {
                 return Err((-32001, WALL5_NOT_LIVE_ERR.to_string()));
             }
+            Err(VaultError::InvalidId(_)) if store.note_path(note_id).is_ok() => {
+                return Err((-32001, WALL5_NOT_LIVE_ERR.to_string()));
+            }
             Err(e) => return Err((-32000, e.to_string())),
         };
         let capped = cap_markdown_resource(base_uri, &note.body, offset);
@@ -2249,6 +2316,41 @@ fn cap_string_to_json_budget(raw: &str, max_json_bytes: usize) -> (String, bool)
     (raw[..best_cut].to_string(), true)
 }
 
+fn cap_note_metadata_fields(note: &mut Note) -> bool {
+    let mut truncated = false;
+    if let Some(ws) = note.workspace.as_deref() {
+        let (capped_ws, t) = cap_string_to_json_budget(ws, MAX_NOTE_WORKSPACE_JSON_BYTES);
+        if t {
+            note.workspace = Some(capped_ws);
+            truncated = true;
+        }
+    }
+    let (capped_title, t_title) = cap_string_to_json_budget(&note.title, MAX_NOTE_TITLE_JSON_BYTES);
+    if t_title {
+        note.title = capped_title;
+        truncated = true;
+    }
+    let (capped_path, t_path) =
+        cap_string_to_json_budget(&note.file_path, MAX_NOTE_FILE_PATH_JSON_BYTES);
+    if t_path {
+        note.file_path = capped_path;
+        truncated = true;
+    }
+    let (capped_created, t_created) =
+        cap_string_to_json_budget(&note.created, MAX_NOTE_TIMESTAMP_JSON_BYTES);
+    if t_created {
+        note.created = capped_created;
+        truncated = true;
+    }
+    let (capped_updated, t_updated) =
+        cap_string_to_json_budget(&note.updated, MAX_NOTE_TIMESTAMP_JSON_BYTES);
+    if t_updated {
+        note.updated = capped_updated;
+        truncated = true;
+    }
+    truncated
+}
+
 fn fit_single_summary_in_list(
     summary: &engram_core::NoteSummary,
     make_envelope: &dyn Fn(Value) -> String,
@@ -2256,12 +2358,18 @@ fn fit_single_summary_in_list(
     let mut clone = summary.clone();
     let (capped_preview, _) = cap_string_to_json_budget(&clone.preview, 1024);
     clone.preview = capped_preview;
-    let (capped_title, _) = cap_string_to_json_budget(&clone.title, 512);
+    let (capped_title, _) = cap_string_to_json_budget(&clone.title, MAX_NOTE_TITLE_JSON_BYTES);
     clone.title = capped_title;
     if let Some(ws) = clone.workspace.as_deref() {
-        let (capped_ws, _) = cap_string_to_json_budget(ws, 256);
+        let (capped_ws, _) = cap_string_to_json_budget(ws, MAX_NOTE_WORKSPACE_JSON_BYTES);
         clone.workspace = Some(capped_ws);
     }
+    let (capped_created, _) =
+        cap_string_to_json_budget(&clone.created, MAX_NOTE_TIMESTAMP_JSON_BYTES);
+    clone.created = capped_created;
+    let (capped_updated, _) =
+        cap_string_to_json_budget(&clone.updated, MAX_NOTE_TIMESTAMP_JSON_BYTES);
+    clone.updated = capped_updated;
     let mut val = serde_json::to_value(&clone).unwrap_or(Value::Null);
     if let Some(obj) = val.as_object_mut() {
         obj.insert("summaryTruncated".into(), json!(true));
@@ -2274,7 +2382,16 @@ fn fit_single_summary_in_list(
     if let Some(obj) = fallback.as_object_mut() {
         obj.insert("summaryTruncated".into(), json!(true));
     }
-    fallback
+    if make_envelope(fallback.clone()).len() <= MAX_INLINE_BYTES {
+        return fallback;
+    }
+    let (capped_id, _) = cap_string_to_json_budget(&clone.id, 256);
+    clone.id = capped_id;
+    let mut emergency = serde_json::to_value(&clone).unwrap_or(Value::Null);
+    if let Some(obj) = emergency.as_object_mut() {
+        obj.insert("summaryTruncated".into(), json!(true));
+    }
+    emergency
 }
 
 fn pack_summary_list_page(
@@ -2519,23 +2636,27 @@ fn pack_list_live_full(notes: Vec<Note>, offset: usize, limit: usize) -> String 
 }
 
 fn fit_single_note_in_list(note: &Note, make_envelope: &dyn Fn(Value) -> String) -> Value {
+    let mut base = note.clone();
+    let _meta_truncated = cap_note_metadata_fields(&mut base);
+    base.body.clear();
+
     let mut lo = 0usize;
     let mut hi = note.body.len();
-    let mut best_cut = 0usize;
+    let mut best_cut: Option<usize> = None;
 
     while lo <= hi {
         let mid = lo + (hi - lo) / 2;
         let cut = snap_utf8_floor(&note.body, mid);
-        let mut clone = note.clone();
+        let mut clone = base.clone();
         clone.body = note.body[..cut].to_string();
         let mut val = serde_json::to_value(&clone).unwrap_or(Value::Null);
         if let Some(obj) = val.as_object_mut() {
-            obj.insert("bodyTruncated".into(), json!(true));
+            obj.insert("bodyTruncated".into(), json!(cut < note.body.len()));
             obj.insert("totalBodyBytes".into(), json!(note.body.len()));
         }
         let encoded = make_envelope(val);
         if encoded.len() <= MAX_INLINE_BYTES {
-            best_cut = cut;
+            best_cut = Some(cut);
             if mid == hi {
                 break;
             }
@@ -2548,11 +2669,16 @@ fn fit_single_note_in_list(note: &Note, make_envelope: &dyn Fn(Value) -> String)
         }
     }
 
-    let mut clone = note.clone();
-    clone.body = note.body[..best_cut].to_string();
+    if best_cut.is_none() {
+        let (capped_id, _) = cap_string_to_json_budget(&base.id, 256);
+        base.id = capped_id;
+    }
+    let final_cut = best_cut.unwrap_or(0);
+    let mut clone = base;
+    clone.body = note.body[..final_cut].to_string();
     let mut val = serde_json::to_value(&clone).unwrap_or(Value::Null);
     if let Some(obj) = val.as_object_mut() {
-        obj.insert("bodyTruncated".into(), json!(true));
+        obj.insert("bodyTruncated".into(), json!(final_cut < note.body.len()));
         obj.insert("totalBodyBytes".into(), json!(note.body.len()));
     }
     val
@@ -2624,19 +2750,31 @@ fn pack_search_results(
 }
 
 fn pack_read_response(
-    note: Note,
+    mut note: Note,
     proposals: Vec<Proposal>,
     offset: usize,
     max_bytes: Option<usize>,
 ) -> String {
-    let total_body_bytes = note.body.len();
-    let start = snap_utf8_ceil(&note.body, offset);
-    let remaining = &note.body[start..];
+    let full_body = std::mem::take(&mut note.body);
+    let total_body_bytes = full_body.len();
+    let start = snap_utf8_ceil(&full_body, offset);
+    let remaining = &full_body[start..];
     let slice_cap = match max_bytes {
-        Some(b) => snap_utf8_floor(remaining, b),
+        Some(b) => {
+            let floored = snap_utf8_floor(remaining, b);
+            if floored == 0 && !remaining.is_empty() {
+                snap_utf8_ceil(remaining, 1)
+            } else {
+                floored
+            }
+        }
         None => remaining.len(),
     };
     let candidate_body = &remaining[..slice_cap];
+
+    // Cap metadata fields on UTF-8 boundaries so oversized frontmatter (e.g. 9 KB workspace)
+    // can never violate MAX_INLINE_BYTES or starve body pagination.
+    let metadata_truncated = cap_note_metadata_fields(&mut note);
 
     // Pack pending proposals within a bounded sub-budget so large proposal queues never starve the note body.
     let proposals_total = proposals.len();
@@ -2654,70 +2792,131 @@ fn pack_read_response(
         proposals_bytes += item_len;
         packed_proposals.push(v);
     }
-    let proposals_truncated = packed_proposals.len() < proposals_total;
 
-    let build = |body_slice: &str, truncated: bool, next_offset: Option<usize>| -> String {
-        let mut sliced_note = note.clone();
+    let build_for = |base_note: &Note,
+                     props: &[Value],
+                     body_slice: &str,
+                     cut: usize,
+                     extra_truncated: bool|
+     -> (String, Option<usize>) {
+        let proposals_truncated = props.len() < proposals_total;
+        let next = start + cut;
+        let has_more = next < total_body_bytes;
+        // Strict forward-progress invariant: ONLY emit nextOffset when next > offset (never stall).
+        let next_offset = if has_more && cut > 0 && next > offset {
+            Some(next)
+        } else {
+            None
+        };
+        let truncated = has_more || proposals_truncated || metadata_truncated || extra_truncated;
+        let mut sliced_note = base_note.clone();
         sliced_note.body = body_slice.to_string();
-        serialize_compact(&json!({
+        let encoded = serialize_compact(&json!({
             "note": sliced_note,
-            "pendingProposals": packed_proposals,
+            "pendingProposals": props,
             "pendingProposalsTotal": proposals_total,
             "proposalsTruncated": proposals_truncated,
             "offset": start,
             "nextOffset": next_offset,
             "totalBodyBytes": total_body_bytes,
             "truncated": truncated
-        }))
+        }));
+        (encoded, next_offset)
     };
 
-    // Fast path: full candidate slice fits under MAX_INLINE_BYTES
-    let full_end = start + candidate_body.len();
-    let full_more = full_end < total_body_bytes;
-    let full_encoded = build(
-        candidate_body,
-        full_more || proposals_truncated,
-        if full_more { Some(full_end) } else { None },
-    );
-    if full_encoded.len() <= MAX_INLINE_BYTES {
-        return full_encoded;
-    }
+    let search_best_fit =
+        |base_note: &Note, props: &[Value]| -> Option<(usize, String, Option<usize>)> {
+            // Fast path: full candidate slice fits under MAX_INLINE_BYTES.
+            let (full_encoded, full_next) =
+                build_for(base_note, props, candidate_body, candidate_body.len(), false);
+            if full_encoded.len() <= MAX_INLINE_BYTES {
+                return Some((candidate_body.len(), full_encoded, full_next));
+            }
 
-    // Binary search largest valid UTF-8 prefix of candidate_body that fits within MAX_INLINE_BYTES
-    let mut lo = 0usize;
-    let mut hi = candidate_body.len();
-    let mut best_cut = 0usize;
-    while lo <= hi {
-        let mid = lo + (hi - lo) / 2;
-        let cut = snap_utf8_floor(candidate_body, mid);
-        let next = start + cut;
-        let more = next < total_body_bytes;
-        let encoded = build(
-            &candidate_body[..cut],
-            more || proposals_truncated,
-            if more { Some(next) } else { None },
-        );
-        if encoded.len() <= MAX_INLINE_BYTES {
-            best_cut = cut;
-            if mid == hi {
+            // Binary search largest non-empty valid UTF-8 prefix of candidate_body that fits
+            // within MAX_INLINE_BYTES (monotone over [first_char_len, candidate_body.len())).
+            let first_char_len = candidate_body.chars().next().map_or(0, char::len_utf8);
+            let mut best: Option<(usize, String, Option<usize>)> = None;
+            if first_char_len > 0 {
+                let mut lo = first_char_len;
+                let mut hi = candidate_body.len();
+                while lo <= hi {
+                    let mid = lo + (hi - lo) / 2;
+                    let cut = snap_utf8_floor(candidate_body, mid).max(first_char_len);
+                    let (encoded, next_off) =
+                        build_for(base_note, props, &candidate_body[..cut], cut, false);
+                    if encoded.len() <= MAX_INLINE_BYTES {
+                        best = Some((cut, encoded, next_off));
+                        if mid == hi {
+                            break;
+                        }
+                        lo = mid + 1;
+                    } else {
+                        if mid <= first_char_len {
+                            break;
+                        }
+                        hi = mid - 1;
+                    }
+                }
+            }
+            if best.is_some() {
+                return best;
+            }
+
+            // Fallback: check if empty body slice fits under MAX_INLINE_BYTES (nextOffset = None).
+            let (empty_encoded, empty_next) = build_for(base_note, props, "", 0, false);
+            if empty_encoded.len() <= MAX_INLINE_BYTES {
+                Some((0, empty_encoded, empty_next))
+            } else {
+                None
+            }
+        };
+
+    // Attempt 1: Fit candidate_body alongside packed_proposals.
+    let mut best = search_best_fit(&note, &packed_proposals);
+
+    // Attempt 2: If proposals squeezed best_cut == 0 on a non-empty body (or prevented fitting),
+    // drop/trim packed_proposals from the back first so body makes strict forward progress.
+    if !packed_proposals.is_empty()
+        && (best.is_none()
+            || (!candidate_body.is_empty() && best.as_ref().is_some_and(|(c, _, _)| *c == 0)))
+    {
+        let first_char_len = candidate_body.chars().next().map_or(0, char::len_utf8);
+        while !packed_proposals.is_empty() {
+            packed_proposals.pop();
+            let (probe_encoded, _) = build_for(
+                &note,
+                &packed_proposals,
+                &candidate_body[..first_char_len],
+                first_char_len,
+                false,
+            );
+            if probe_encoded.len() <= MAX_INLINE_BYTES {
+                best = search_best_fit(&note, &packed_proposals);
                 break;
             }
-            lo = mid + 1;
-        } else {
-            if mid == 0 {
-                break;
-            }
-            hi = mid - 1;
+        }
+        if best.is_none()
+            || (!candidate_body.is_empty() && best.as_ref().is_some_and(|(c, _, _)| *c == 0))
+        {
+            best = search_best_fit(&note, &packed_proposals);
         }
     }
 
-    let next = start + best_cut;
-    let more = next < total_body_bytes;
-    build(
-        &candidate_body[..best_cut],
-        more || proposals_truncated,
-        if more { Some(next) } else { None },
-    )
+    if let Some((_cut, encoded, next_off)) = best {
+        debug_assert!(encoded.len() <= MAX_INLINE_BYTES);
+        debug_assert!(next_off.map_or(true, |n| n > offset));
+        return encoded;
+    }
+
+    // Attempt 3 (extreme fallback, e.g. synthetic oversized note.id): cap remaining fields and
+    // return nextOffset = None rather than violating MAX_INLINE_BYTES or stalling.
+    let (capped_id, _) = cap_string_to_json_budget(&note.id, 256);
+    note.id = capped_id;
+    let (fallback_encoded, fallback_next) = build_for(&note, &[], "", 0, true);
+    debug_assert!(fallback_encoded.len() <= MAX_INLINE_BYTES);
+    debug_assert!(fallback_next.is_none());
+    fallback_encoded
 }
 
 fn pack_propose_response(proposal: Proposal) -> String {
@@ -4117,7 +4316,7 @@ mod tests {
             "--ref-tags".into(),
             "secret_priv_tag,missing_404_tag".into(),
         ];
-        assert!(is_cli_readonly_status(&cli_args));
+        assert!(is_cli_readonly_command(&cli_args));
 
         let ro_store = VaultStore::open_readonly(tmp.path());
         assert_eq!(run_cli_mode(&ro_store, &cli_args), 0);
@@ -4319,5 +4518,536 @@ mod tests {
             .collect();
         assert_eq!(tool_names.len(), 7);
         assert!(!tool_names.contains("engram_cli_list_live"));
+    }
+
+    #[test]
+    fn engram_b1_mcp_and_cli_close_ntfs_case_oracle_frontmatter_oracle_and_phantom_rows() {
+        let dir = TempDir::new().unwrap();
+        let store = VaultStore::open(dir.path()).unwrap();
+
+        fs::write(
+            dir.path().join("SecretRoadmap.md"),
+            "---\nid: SecretRoadmap\nlive: false\n---\n\n# Secret Roadmap\n\nTOP_SECRET_ROADMAP_999\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("NoIdLive.md"),
+            "---\nlive: true\n---\n\n# NoId Live Note\n\nVisible exact-case body.\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("CopiedSecret.md"),
+            "---\nid: OriginalSecretId\nlive: false\n---\n\n# Copied Secret\n\nSECRET_COPY_888\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("CopiedLive.md"),
+            "---\nid: OriginalLiveId\nlive: true\n---\n\n# Copied Live\n\nLIVE_COPY_777\n",
+        )
+        .unwrap();
+        store.sync_from_disk().unwrap();
+
+        let db_path = dir.path().join(INDEX_DB_NAME);
+        let wal_path = dir.path().join(format!("{INDEX_DB_NAME}-wal"));
+        let before_cc = fs::read(&db_path).unwrap()[24..28].to_vec();
+        let before_wal = fs::read(&wal_path).unwrap_or_default();
+
+        // Capture byte-exact baselines for "doesnotexist" across all MCP tools, resources/read, and CLI propose.
+        let baseline_tools = [
+            ("engram_read", call_tool(&store, "engram_read", json!({"note_id": "doesnotexist"}))),
+            (
+                "engram_propose_block",
+                call_tool(
+                    &store,
+                    "engram_propose_block",
+                    json!({"note_id": "doesnotexist", "content": "Probe"}),
+                ),
+            ),
+            (
+                "engram_list_proposals",
+                call_tool(&store, "engram_list_proposals", json!({"note_id": "doesnotexist"})),
+            ),
+            (
+                "engram_open_pane",
+                call_tool(&store, "engram_open_pane", json!({"note_id": "doesnotexist"})),
+            ),
+            (
+                "engram_app_snapshot",
+                call_tool(&store, "engram_app_snapshot", json!({"note_id": "doesnotexist"})),
+            ),
+        ];
+        let baseline_resource = handle_request(
+            &store,
+            &json!({"jsonrpc":"2.0","id":77,"method":"resources/read","params":{"uri":"engram://note/doesnotexist"}}),
+        )
+        .unwrap();
+        let baseline_cli =
+            execute_cli_propose(&store, None, Some("doesnotexist"), "insight", "Agent", "Probe")
+                .unwrap();
+
+        for probe_id in ["secretroadmap", "noidlive", "CopiedSecret", "CopiedLive"] {
+            for (tool_name, baseline) in &baseline_tools {
+                let args = if *tool_name == "engram_propose_block" {
+                    json!({"note_id": probe_id, "content": "Probe"})
+                } else {
+                    json!({"note_id": probe_id})
+                };
+                let resp = call_tool(&store, tool_name, args);
+                let resp_str = serialize_compact(&resp);
+                assert_eq!(
+                    resp_str,
+                    serialize_compact(baseline),
+                    "{tool_name}({probe_id}) must match doesnotexist byte-for-byte"
+                );
+                assert!(!resp_str.contains("SecretRoadmap"));
+                assert!(!resp_str.contains("OriginalSecretId"));
+                assert!(!resp_str.contains("OriginalLiveId"));
+            }
+
+            let res_resp = handle_request(
+                &store,
+                &json!({"jsonrpc":"2.0","id":77,"method":"resources/read","params":{"uri": format!("engram://note/{probe_id}")}}),
+            )
+            .unwrap();
+            assert_eq!(
+                serialize_compact(&res_resp),
+                serialize_compact(&baseline_resource),
+                "resources/read(engram://note/{probe_id}) must match doesnotexist byte-for-byte"
+            );
+
+            let cli_resp =
+                execute_cli_propose(&store, None, Some(probe_id), "insight", "Agent", "Probe")
+                    .unwrap();
+            assert_eq!(cli_resp["queued"], baseline_cli["queued"]);
+            assert_eq!(cli_resp["skipped"], baseline_cli["skipped"]);
+            assert_eq!(cli_resp["reason"], baseline_cli["reason"]);
+            assert_eq!(cli_resp["reason"], "note_not_found_or_not_live");
+            let cli_str = serialize_compact(&cli_resp);
+            assert!(!cli_str.contains("SecretRoadmap"));
+            assert!(!cli_str.contains("OriginalSecretId"));
+            assert!(!cli_str.contains("OriginalLiveId"));
+        }
+
+        // Verify zero SQLite mutations and zero phantom rows after all probes.
+        let after_cc = fs::read(&db_path).unwrap()[24..28].to_vec();
+        let after_wal = fs::read(&wal_path).unwrap_or_default();
+        assert_eq!(before_cc, after_cc, "probes must not modify .index.db");
+        assert_eq!(before_wal, after_wal, "probes must not modify .index.db-wal");
+
+        let live_list = parse_tool_json(&call_tool(&store, "engram_list_live", json!({})));
+        let live_ids: Vec<&str> = live_list["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            live_ids,
+            vec!["NoIdLive"],
+            "querying 'noidlive' must not insert a phantom duplicate row"
+        );
+
+        // Hard-negative 1: exact-case Live note works across all tools + resource + CLI propose.
+        let ok_read = parse_tool_json(&call_tool(&store, "engram_read", json!({"note_id": "NoIdLive"})));
+        assert_eq!(ok_read["note"]["id"], "NoIdLive");
+        let ok_prop = parse_tool_json(&call_tool(
+            &store,
+            "engram_propose_block",
+            json!({"note_id": "NoIdLive", "content": "Exact-case whisper"}),
+        ));
+        assert_eq!(ok_prop["queued"], true);
+        let ok_list_p = parse_tool_json(&call_tool(
+            &store,
+            "engram_list_proposals",
+            json!({"note_id": "NoIdLive"}),
+        ));
+        assert_eq!(ok_list_p["count"], 1);
+        let ok_pane = call_tool(&store, "engram_open_pane", json!({"note_id": "NoIdLive"}));
+        assert_eq!(ok_pane["result"]["isError"], false);
+        assert_eq!(ok_pane["result"]["structuredContent"]["selectedNoteId"], "NoIdLive");
+        let ok_res = handle_request(
+            &store,
+            &json!({"jsonrpc":"2.0","id":78,"method":"resources/read","params":{"uri":"engram://note/NoIdLive"}}),
+        )
+        .unwrap();
+        assert!(ok_res["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Visible exact-case body."));
+        let ok_cli =
+            execute_cli_propose(&store, None, Some("NoIdLive"), "task", "Agent", "CLI exact-case")
+                .unwrap();
+        assert_eq!(ok_cli["queued"], true);
+
+        // Hard-negative 2: syntactically invalid path-traversal / empty IDs are still rejected cleanly.
+        for bad_id in ["../evil", ""] {
+            let r_read = call_tool(&store, "engram_read", json!({"note_id": bad_id}));
+            assert_eq!(r_read["error"]["code"], -32000, "engram_read must reject {bad_id:?}");
+            let r_prop = call_tool(
+                &store,
+                "engram_propose_block",
+                json!({"note_id": bad_id, "content": "Nope"}),
+            );
+            assert_eq!(
+                r_prop["error"]["code"], -32000,
+                "engram_propose_block must reject {bad_id:?}"
+            );
+            let r_lp = call_tool(&store, "engram_list_proposals", json!({"note_id": bad_id}));
+            assert_eq!(
+                r_lp["error"]["code"], -32000,
+                "engram_list_proposals must reject {bad_id:?}"
+            );
+            let r_res = handle_request(
+                &store,
+                &json!({"jsonrpc":"2.0","id":79,"method":"resources/read","params":{"uri": format!("engram://note/{bad_id}")}}),
+            )
+            .unwrap();
+            assert_eq!(
+                r_res["error"]["code"], -32000,
+                "resources/read must reject {bad_id:?}"
+            );
+        }
+        let r_pane_bad = call_tool(&store, "engram_open_pane", json!({"note_id": "../evil"}));
+        assert_eq!(r_pane_bad["error"]["code"], -32000);
+        assert!(execute_cli_propose(&store, None, Some("../evil"), "insight", "Agent", "Nope").is_err());
+    }
+
+    #[test]
+    fn engram_b2_oversized_metadata_8800b_cap_and_strict_forward_pagination() {
+        let dir = TempDir::new().unwrap();
+        let store = VaultStore::open(dir.path()).unwrap();
+
+        // 1. Live note on disk with a 9,000+ byte UTF-8 workspace and 14 KiB multibyte body.
+        let huge_ws = "ws-🚀-".repeat(1_300); // > 9,000 UTF-8 bytes
+        assert!(huge_ws.len() > 9_000);
+        let body_chunk = "Body line αβγ 日本語 🚀 with \"quotes\" and\nnewlines.\n";
+        let mut big_body = String::from("# Huge Workspace Live Note\n\n");
+        while big_body.len() < 14_000 {
+            big_body.push_str(body_chunk);
+        }
+        fs::write(
+            dir.path().join("BigWsLive.md"),
+            format!(
+                "---\nid: BigWsLive\nlive: true\nworkspace: \"{huge_ws}\"\n---\n\n{big_body}"
+            ),
+        )
+        .unwrap();
+        store.sync_from_disk().unwrap();
+
+        for i in 0..5 {
+            store
+                .add_proposal(
+                    "BigWsLive",
+                    "Antigravity",
+                    ProposalKind::Insight,
+                    &format!("Whisper #{i} {}", "detail ".repeat(40)),
+                )
+                .unwrap();
+        }
+
+        // engram_read stays <= 8,800 B on every page, caps workspace <= 256 B JSON, and reassembles body losslessly.
+        let mut assembled = String::new();
+        let mut offset = 0usize;
+        let mut pages = 0usize;
+        loop {
+            let page = parse_tool_json(&call_tool(
+                &store,
+                "engram_read",
+                json!({"note_id": "BigWsLive", "offset": offset}),
+            ));
+            let ws_val = page["note"]["workspace"].as_str().unwrap();
+            assert!(
+                serialize_compact(&json!(ws_val)).len() <= MAX_NOTE_WORKSPACE_JSON_BYTES,
+                "workspace must be capped <= {MAX_NOTE_WORKSPACE_JSON_BYTES} JSON bytes"
+            );
+            let piece = page["note"]["body"].as_str().unwrap();
+            assert!(!piece.is_empty(), "non-empty remaining body must make forward progress");
+            assembled.push_str(piece);
+            pages += 1;
+            assert!(pages <= 10, "BigWsLive pagination failed to terminate");
+            match page["nextOffset"].as_u64() {
+                Some(next) => {
+                    assert!(
+                        next as usize > offset,
+                        "nextOffset ({next}) must strictly exceed offset ({offset})"
+                    );
+                    offset = next as usize;
+                }
+                None => break,
+            }
+        }
+        assert!(pages >= 2);
+        assert_eq!(assembled, big_body);
+
+        // engram_list_live (both include_body=false and include_body=true) and engram_search stay <= 8,800 B.
+        for include_body in [false, true] {
+            let list_data = parse_tool_json(&call_tool(
+                &store,
+                "engram_list_live",
+                json!({"include_body": include_body}),
+            ));
+            assert_eq!(list_data["count"], 1);
+            let ws_listed = list_data["notes"][0]["workspace"].as_str().unwrap();
+            assert!(serialize_compact(&json!(ws_listed)).len() <= MAX_NOTE_WORKSPACE_JSON_BYTES);
+        }
+        let search_data = parse_tool_json(&call_tool(
+            &store,
+            "engram_search",
+            json!({"query": "Huge Workspace"}),
+        ));
+        assert_eq!(search_data["count"], 1);
+
+        // 2. Direct pack_read_response tests: oversized title/file_path, proposal squeeze, and non-stalling fallback.
+        let make_synth_note = |id: String, title: String, ws: Option<String>, file_path: String, body: String| Note {
+            id,
+            title,
+            body,
+            live: true,
+            live_until: None,
+            workspace: ws,
+            pinned: false,
+            created: "2026-12-14T10:00:00Z".into(),
+            updated: "2026-12-14T10:00:00Z".into(),
+            file_path,
+            pending_proposals: 0,
+        };
+
+        // 2a. Oversized workspace + title + file_path (all 9,000 B multibyte) stay <= 8,800 B and advance.
+        let synth_meta = make_synth_note(
+            "meta-big".into(),
+            "T🚀".repeat(2_000),
+            Some("W🚀".repeat(2_000)),
+            "C:\\dir\\".repeat(1_500),
+            "Hello world! ".repeat(800),
+        );
+        let resp_meta = pack_read_response(synth_meta, vec![], 0, None);
+        assert!(resp_meta.len() <= MAX_INLINE_BYTES);
+        let val_meta: Value = serde_json::from_str(&resp_meta).unwrap();
+        assert!(
+            serialize_compact(&val_meta["note"]["workspace"]).len() <= MAX_NOTE_WORKSPACE_JSON_BYTES
+        );
+        assert!(serialize_compact(&val_meta["note"]["title"]).len() <= MAX_NOTE_TITLE_JSON_BYTES);
+        assert!(
+            serialize_compact(&val_meta["note"]["filePath"]).len()
+                <= MAX_NOTE_FILE_PATH_JSON_BYTES
+        );
+        assert!(val_meta["nextOffset"].as_u64().unwrap() > 0);
+
+        // 2b. Proposals squeeze best_cut == 0 -> pack_read_response drops proposals first so body advances!
+        let mut squeeze_note = make_synth_note(
+            "k".repeat(6_600),
+            "Squeeze".into(),
+            Some("ws".into()),
+            "squeeze.md".into(),
+            "Body must advance past proposals!".into(),
+        );
+        squeeze_note.pending_proposals = 2;
+        let squeeze_props = vec![
+            Proposal {
+                id: "p1".into(),
+                note_id: "k".into(),
+                source: "Agent".into(),
+                kind: ProposalKind::Insight,
+                content: "A".repeat(1_000),
+                status: ProposalStatus::Pending,
+                created: "2026-12-14T10:00:00Z".into(),
+            },
+            Proposal {
+                id: "p2".into(),
+                note_id: "k".into(),
+                source: "Agent".into(),
+                kind: ProposalKind::Insight,
+                content: "B".repeat(1_000),
+                status: ProposalStatus::Pending,
+                created: "2026-12-14T10:00:00Z".into(),
+            },
+        ];
+        let resp_squeeze = pack_read_response(squeeze_note, squeeze_props, 0, None);
+        assert!(resp_squeeze.len() <= MAX_INLINE_BYTES);
+        let val_squeeze: Value = serde_json::from_str(&resp_squeeze).unwrap();
+        assert_eq!(
+            val_squeeze["note"]["body"].as_str().unwrap(),
+            "Body must advance past proposals!"
+        );
+        assert_eq!(val_squeeze["proposalsTruncated"], true);
+        assert_eq!(val_squeeze["nextOffset"], Value::Null);
+
+        // 2c. Cannot fit >= 1 char even after capping metadata & dropping proposals -> nextOffset MUST be null (never stall).
+        let base_probe_len = pack_read_response(
+            make_synth_note("z".into(), "T".into(), None, "f".into(), "".into()),
+            vec![],
+            0,
+            None,
+        )
+        .len();
+        let exact_pad = MAX_INLINE_BYTES.saturating_sub(base_probe_len);
+        let tight_id = "z".repeat(1 + exact_pad);
+        let tight_note = make_synth_note(
+            tight_id.clone(),
+            "T".into(),
+            None,
+            "f".into(),
+            "\u{0001} cannot fit 6-byte escaped char".into(),
+        );
+        let resp_tight = pack_read_response(tight_note, vec![], 0, None);
+        assert!(resp_tight.len() <= MAX_INLINE_BYTES);
+        let val_tight: Value = serde_json::from_str(&resp_tight).unwrap();
+        assert_eq!(val_tight["note"]["id"], tight_id);
+        assert_eq!(val_tight["note"]["body"], "");
+        assert_eq!(val_tight["nextOffset"], Value::Null);
+        assert_eq!(val_tight["truncated"], true);
+
+        // 2d. Extreme synthetic > 8,800 B id fallback still obeys <= 8,800 B and nextOffset = null.
+        let extreme_note = make_synth_note(
+            "x".repeat(9_500),
+            "T".into(),
+            None,
+            "f".into(),
+            "Some body".into(),
+        );
+        let resp_extreme = pack_read_response(extreme_note, vec![], 0, None);
+        assert!(resp_extreme.len() <= MAX_INLINE_BYTES);
+        let val_extreme: Value = serde_json::from_str(&resp_extreme).unwrap();
+        assert_eq!(val_extreme["nextOffset"], Value::Null);
+        assert_eq!(val_extreme["truncated"], true);
+
+        // 3. Hard-negative: normal note with short metadata is NOT marked truncated and paginates normally.
+        let normal = store
+            .create_note(
+                Some("# Normal Note\n\nShort clean body.\n".into()),
+                Some("engram".into()),
+                true,
+            )
+            .unwrap();
+        let normal_read = parse_tool_json(&call_tool(
+            &store,
+            "engram_read",
+            json!({"note_id": normal.id}),
+        ));
+        assert_eq!(normal_read["truncated"], false);
+        assert_eq!(normal_read["nextOffset"], Value::Null);
+        assert_eq!(normal_read["note"]["workspace"], "engram");
+        assert_eq!(normal_read["note"]["body"], "# Normal Note\n\nShort clean body.\n");
+    }
+
+    #[test]
+    fn wave9a2_cli_readonly_commands_and_fail_closed_unknown_flags() {
+        let tmp = tempfile::tempdir().unwrap();
+        let uncreated_vault = tmp.path().join("never_created_vault");
+
+        // 1. list-live, list_live, status, and doctor are strictly read-only commands; propose is not
+        assert!(is_cli_readonly_command(&[
+            "--cli".into(),
+            "list-live".into(),
+            "--include-body".into(),
+        ]));
+        assert!(is_cli_readonly_command(&["--cli".into(), "list_live".into()]));
+        assert!(is_cli_readonly_command(&["--cli".into(), "doctor".into()]));
+        assert!(is_cli_readonly_command(&[
+            "--cli".into(),
+            "status".into(),
+            "--ref-tags".into(),
+            "a,b".into(),
+        ]));
+        assert!(!is_cli_readonly_command(&[
+            "--cli".into(),
+            "propose".into(),
+            "--content".into(),
+            "hi".into(),
+        ]));
+
+        // 2. Running list-live and doctor on an open_readonly vault performs 0 writes and 0 dir creations
+        let ro_missing = VaultStore::open_readonly(&uncreated_vault);
+        assert_eq!(
+            run_cli_mode(&ro_missing, &["--cli".into(), "doctor".into()]),
+            0
+        );
+        assert_eq!(
+            run_cli_mode(
+                &ro_missing,
+                &["--cli".into(), "list-live".into(), "--include-body".into()]
+            ),
+            0
+        );
+        assert!(
+            !uncreated_vault.exists(),
+            "readonly doctor/list-live must never create vault directory"
+        );
+
+        // 3. Running list-live on a populated vault produces 0 DB/WAL mutations and exposes readonly: true
+        let vault = tmp.path().join("vault");
+        let rw = VaultStore::open(&vault).unwrap();
+        let live = rw
+            .create_note(Some("# Live RO Check\n\nBody.".into()), Some("Research".into()), true)
+            .unwrap();
+        let db_path = vault.join(".index.db");
+        let wal_path = vault.join(".index.db-wal");
+        let before_header = fs::read(&db_path).unwrap();
+        let before_cc = before_header[24..28].to_vec();
+        let before_wal = fs::read(&wal_path).unwrap_or_default();
+
+        let ro = VaultStore::open_readonly(&vault);
+        let val = execute_cli_list_live(&ro, Some("Research"), true).unwrap();
+        assert_eq!(val["ok"], true);
+        assert_eq!(val["readonly"], true);
+        assert_eq!(val["count"], 1);
+        assert_eq!(val["notes"][0]["id"], live.id);
+
+        let after_header = fs::read(&db_path).unwrap();
+        let after_wal = fs::read(&wal_path).unwrap_or_default();
+        assert_eq!(before_cc, &after_header[24..28], "list-live must perform 0 DB writes");
+        assert_eq!(before_wal, after_wal, "list-live must not mutate WAL");
+
+        // 4. Unknown CLI flags and malformed flag arguments fail closed (exit 2, naming offending flag)
+        let bad_flag_err = parse_cli_args(&[
+            "--cli".into(),
+            "list-live".into(),
+            "--totally-unknown-flag".into(),
+        ])
+        .unwrap_err();
+        assert!(
+            bad_flag_err.contains("--totally-unknown-flag"),
+            "error must name offending flag: {bad_flag_err}"
+        );
+        assert_eq!(
+            run_cli_mode(
+                &ro,
+                &[
+                    "--cli".into(),
+                    "list-live".into(),
+                    "--totally-unknown-flag".into(),
+                ]
+            ),
+            2
+        );
+        assert_eq!(
+            run_cli_mode(
+                &ro,
+                &["--cli".into(), "list-live".into(), "--workspace".into()]
+            ),
+            2
+        );
+        assert_eq!(
+            run_cli_mode(
+                &ro,
+                &[
+                    "--cli".into(),
+                    "list-live".into(),
+                    "--include-body=maybe".into(),
+                ]
+            ),
+            2
+        );
+        assert_eq!(
+            run_cli_mode(
+                &ro,
+                &[
+                    "--cli".into(),
+                    "list-live".into(),
+                    "unexpected-extra-positional".into(),
+                ]
+            ),
+            2
+        );
     }
 }
