@@ -22,6 +22,7 @@ const _: () = assert!(!MCP_APP_HTML.is_empty() && MCP_APP_HTML.len() <= MAX_MCP_
 const MAX_OPEN_PANE_BYTES: usize = 4_096;
 const MAX_APP_SNAPSHOT_BYTES: usize = 256 * 1024;
 const MAX_APP_NOTE_BODY_BYTES: usize = 64 * 1024;
+const MAX_CLI_LIST_LIVE_BODY_BYTES: usize = 32 * 1024;
 const MAX_APP_PROPOSALS_PER_LIST: usize = 50;
 const MAX_APP_TASKS_PER_LIST: usize = 60;
 const MAX_TASK_TEXT_BYTES: usize = 600;
@@ -274,6 +275,73 @@ fn execute_cli_status(store: &VaultStore, ref_tags: &[String]) -> Result<Value, 
     }))
 }
 
+/// Authoritative Wall-5 CLI listing of active Live notes (`engram-mcp --cli list-live`).
+/// Delegates strictly to `VaultStore::list_live_full_notes` (`Note::is_live_now()`),
+/// excluding Private (`live: false`) and expired `live_until` notes with zero existence
+/// leakage and capping per-note `--include-body` payloads at 32 KiB UTF-8.
+fn execute_cli_list_live(
+    store: &VaultStore,
+    workspace: Option<&str>,
+    include_body: bool,
+) -> Result<Value, String> {
+    let ws_filter = workspace.map(str::trim).filter(|s| !s.is_empty());
+    let live_notes = store
+        .list_live_full_notes(ws_filter)
+        .map_err(|e| format!("list_live_full_notes failed: {e}"))?;
+
+    let mut notes_json: Vec<Value> = Vec::with_capacity(live_notes.len());
+    for note in live_notes {
+        if !note.is_live_now() {
+            continue;
+        }
+        let tags = extract_note_tags(&note.body, 16);
+        let tasks: Vec<Value> = extract_open_markdown_tasks(&note.body)
+            .into_iter()
+            .take(MAX_APP_TASKS_PER_LIST)
+            .map(|t| {
+                json!({
+                    "line": t.line_number,
+                    "text": t.text,
+                    "hash": t.hash,
+                    "stage": t.stage,
+                    "priority": t.priority,
+                })
+            })
+            .collect();
+
+        let mut item = json!({
+            "id": note.id,
+            "title": note.title,
+            "workspace": note.workspace,
+            "pinned": note.pinned,
+            "live_until": note.live_until,
+            "updated_utc": note.updated,
+            "tags": tags,
+            "tasks": tasks,
+        });
+        if include_body {
+            let cut = snap_utf8_floor(&note.body, MAX_CLI_LIST_LIVE_BODY_BYTES);
+            if let Some(obj) = item.as_object_mut() {
+                obj.insert(
+                    "body".to_string(),
+                    Value::String(note.body[..cut].to_string()),
+                );
+                if cut < note.body.len() {
+                    obj.insert("body_truncated".to_string(), Value::Bool(true));
+                }
+            }
+        }
+        notes_json.push(item);
+    }
+
+    Ok(json!({
+        "ok": true,
+        "vault": store.root().to_string_lossy(),
+        "count": notes_json.len(),
+        "notes": notes_json,
+    }))
+}
+
 fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
     let mut subcmd = String::new();
     let mut workspace: Option<String> = None;
@@ -282,6 +350,7 @@ fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
     let mut author = "Connectome".to_string();
     let mut content = String::new();
     let mut ref_tags: Vec<String> = Vec::new();
+    let mut include_body = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -349,6 +418,13 @@ fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
             _ if a.starts_with("--ref-tag=") => {
                 push_ref_tags_csv(&mut ref_tags, a.trim_start_matches("--ref-tag="));
             }
+            "--include-body" => {
+                include_body = true;
+            }
+            _ if a.starts_with("--include-body=") => {
+                let raw = a.trim_start_matches("--include-body=").trim();
+                include_body = !matches!(raw.to_ascii_lowercase().as_str(), "false" | "0" | "no");
+            }
             other if !other.starts_with('-') && subcmd.is_empty() => {
                 subcmd = other.to_ascii_lowercase();
             }
@@ -368,6 +444,18 @@ fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
             });
             println!("{}", serialize_compact(&info));
             0
+        }
+        "list-live" | "list_live" => {
+            match execute_cli_list_live(store, workspace.as_deref(), include_body) {
+                Ok(val) => {
+                    println!("{}", serialize_compact(&val));
+                    0
+                }
+                Err(err) => {
+                    eprintln!("[engram-mcp --cli list-live] {err}");
+                    1
+                }
+            }
         }
         "status" => match execute_cli_status(store, &ref_tags) {
             Ok(val) => {
@@ -397,7 +485,7 @@ fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
             }
         },
         _ => {
-            eprintln!("Usage: engram-mcp [--version] | --cli doctor [--vault <dir>] | --cli status [--vault <dir>] --ref-tags <tag1,tag2,...> | --cli propose [--vault <dir>] [--workspace <ws>] [--note-id <id>] [--kind insight|task|link|cleanup|title] [--author <name>] --content <text>");
+            eprintln!("Usage: engram-mcp [--version] | --cli doctor [--vault <dir>] | --cli list-live [--vault <dir>] [--workspace <ws>] [--include-body] | --cli status [--vault <dir>] --ref-tags <tag1,tag2,...> | --cli propose [--vault <dir>] [--workspace <ws>] [--note-id <id>] [--kind insight|task|link|cleanup|title] [--author <name>] --content <text>");
             2
         }
     }
@@ -4083,5 +4171,153 @@ mod tests {
         let after_wal = fs::read(&wal_path).unwrap_or_default();
         assert_eq!(before_cc, &after_header[24..28], "CLI status must perform 0 DB writes");
         assert_eq!(before_wal, after_wal, "CLI status must not touch SQLite WAL");
+    }
+
+    #[test]
+    fn cli_list_live_enforces_wall5_and_caps_body_at_32kib() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VaultStore::open(tmp.path()).unwrap();
+
+        // 1. Persistent Live note in Research workspace with oversized (>32 KiB) multi-byte UTF-8 body
+        let mut big_body = String::from(
+            "# Live Research Note #mesh #needle\n- [ ] Verify BORSUK-62 #needle [P0]\n- [ ] Certify witness #certify\n",
+        );
+        while big_body.len() <= MAX_CLI_LIST_LIVE_BODY_BYTES + 2048 {
+            big_body.push_str("αβγδεζηθ 0123456789 payload chunk\n");
+        }
+        let live_note = store
+            .create_note(Some(big_body), Some("Research".to_string()), true)
+            .unwrap();
+        store
+            .update_note(
+                &live_note.id,
+                UpdateNotePatch {
+                    pinned: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // 2. Active ephemeral Live note (live=false, future live_until) in General workspace
+        let future_until = engram_core::compute_live_until_rfc3339(60);
+        let ephemeral_live = store
+            .create_note(
+                Some("# Active Ephemeral Note\nEphemeral active body #mesh".to_string()),
+                Some("General".to_string()),
+                false,
+            )
+            .unwrap();
+        store
+            .update_note(
+                &ephemeral_live.id,
+                UpdateNotePatch {
+                    live: Some(false),
+                    live_until: Some(Some(future_until)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // 3. Private note (live=false, pinned=true) mentioning BORSUK-62 and #needle — MUST NOT LEAK
+        let priv_note = store
+            .create_note(
+                Some("# TOP_SECRET_PRIVATE_TITLE\nPRIVATE_BODY_SECRET_999 BORSUK-62 #needle #mesh\n- [ ] Private task #needle".to_string()),
+                Some("Research".to_string()),
+                false,
+            )
+            .unwrap();
+        store
+            .update_note(
+                &priv_note.id,
+                UpdateNotePatch {
+                    pinned: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // 4. Expired ephemeral note (live=false, past live_until) — MUST NOT LEAK
+        let expired_note = store
+            .create_note(
+                Some("# EXPIRED_SECRET_TITLE\nEXPIRED_BODY_SECRET_777 BORSUK-62 #needle".to_string()),
+                Some("Research".to_string()),
+                false,
+            )
+            .unwrap();
+        store
+            .update_note(
+                &expired_note.id,
+                UpdateNotePatch {
+                    live: Some(false),
+                    live_until: Some(Some("2020-01-01T00:00:00Z".to_string())),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        // Compact listing (include_body = false): strictly 2 active live notes, no body field, zero leakage
+        let compact_val = execute_cli_list_live(&store, None, false).unwrap();
+        let compact_str = serialize_compact(&compact_val);
+        assert_eq!(compact_val["ok"], true);
+        assert_eq!(compact_val["count"], 2);
+        let notes = compact_val["notes"].as_array().unwrap();
+        assert_eq!(notes.len(), 2);
+        let ids: BTreeSet<&str> = notes.iter().filter_map(|n| n["id"].as_str()).collect();
+        assert!(ids.contains(live_note.id.as_str()));
+        assert!(ids.contains(ephemeral_live.id.as_str()));
+        assert!(!ids.contains(priv_note.id.as_str()));
+        assert!(!ids.contains(expired_note.id.as_str()));
+        assert!(!compact_str.contains("TOP_SECRET_PRIVATE_TITLE"));
+        assert!(!compact_str.contains("PRIVATE_BODY_SECRET_999"));
+        assert!(!compact_str.contains("EXPIRED_SECRET_TITLE"));
+        assert!(!compact_str.contains("EXPIRED_BODY_SECRET_777"));
+        assert!(!compact_str.contains(&priv_note.id));
+        assert!(!compact_str.contains(&expired_note.id));
+        for n in notes {
+            assert!(n.get("body").is_none());
+            assert!(n["updated_utc"].is_string());
+            assert!(n["tags"].is_array());
+            assert!(n["tasks"].is_array());
+        }
+
+        // Workspace-filtered listing with --include-body: strictly Research live note, body <= 32 KiB
+        let full_val = execute_cli_list_live(&store, Some("Research"), true).unwrap();
+        let full_str = serialize_compact(&full_val);
+        assert_eq!(full_val["ok"], true);
+        assert_eq!(full_val["count"], 1);
+        let research_notes = full_val["notes"].as_array().unwrap();
+        assert_eq!(research_notes[0]["id"], live_note.id);
+        assert_eq!(research_notes[0]["pinned"], true);
+        assert_eq!(research_notes[0]["body_truncated"], true);
+        let body = research_notes[0]["body"].as_str().unwrap();
+        assert!(body.len() <= MAX_CLI_LIST_LIVE_BODY_BYTES);
+        assert!(body.contains("Verify BORSUK-62"));
+        let tasks = research_notes[0]["tasks"].as_array().unwrap();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0]["stage"], "needle");
+        assert_eq!(tasks[0]["priority"], 0);
+        assert!(!full_str.contains("PRIVATE_BODY_SECRET_999"));
+        assert!(!full_str.contains("EXPIRED_BODY_SECRET_777"));
+
+        // CLI dispatcher smoke check
+        let args: Vec<String> = vec![
+            "--cli".into(),
+            "list-live".into(),
+            "--workspace".into(),
+            "Research".into(),
+            "--include-body".into(),
+        ];
+        assert_eq!(run_cli_mode(&store, &args), 0);
+
+        // Wall 3: +0 B MCP schema change (strictly 7 existing Engram MCP tools, zero CLI tool leaks)
+        let tools_val = handle_tools_list();
+        let tool_names: BTreeSet<&str> = tools_val["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(tool_names.len(), 7);
+        assert!(!tool_names.contains("engram_cli_list_live"));
     }
 }
