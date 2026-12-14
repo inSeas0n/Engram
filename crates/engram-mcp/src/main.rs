@@ -46,6 +46,35 @@ fn mcp_app_ui_meta() -> Value {
     })
 }
 
+const SOURCE_HASH: &str = env!("ENGRAM_MCP_SOURCE_HASH");
+const SOURCE_HASH_MARKER_PREFIX: &str = "CONNECTOME_SOURCE_HASH=engram-mcp:";
+const SOURCE_HASH_MARKER: &str = concat!(
+    "CONNECTOME_SOURCE_HASH=engram-mcp:",
+    env!("ENGRAM_MCP_SOURCE_HASH"),
+    "\0"
+);
+
+fn embedded_source_hash() -> &'static str {
+    let marker = std::hint::black_box(SOURCE_HASH_MARKER);
+    marker
+        .strip_prefix(SOURCE_HASH_MARKER_PREFIX)
+        .and_then(|s| s.strip_suffix('\0'))
+        .unwrap_or(SOURCE_HASH)
+}
+
+fn build_doctor_json(store: &VaultStore) -> Value {
+    json!({
+        "ok": true,
+        "readonly": true,
+        "name": format!("{SERVER_NAME}-mcp"),
+        "version": SERVER_VERSION,
+        "source_hash": embedded_source_hash(),
+        "core_source_hash": engram_core::CORE_SOURCE_HASH,
+        "protocolVersion": DEFAULT_PROTOCOL_VERSION,
+        "vault": store.root().to_string_lossy(),
+    })
+}
+
 fn format_version_line() -> String {
     format!("{SERVER_NAME}-mcp {SERVER_VERSION}")
 }
@@ -492,14 +521,7 @@ fn run_cli_mode(store: &VaultStore, args: &[String]) -> i32 {
 
     match parsed.subcmd.as_str() {
         "doctor" => {
-            let info = json!({
-                "ok": true,
-                "readonly": true,
-                "name": format!("{SERVER_NAME}-mcp"),
-                "version": SERVER_VERSION,
-                "protocolVersion": DEFAULT_PROTOCOL_VERSION,
-                "vault": store.root().to_string_lossy(),
-            });
+            let info = build_doctor_json(store);
             println!("{}", serialize_compact(&info));
             0
         }
@@ -3840,6 +3862,20 @@ mod tests {
         let store = VaultStore::open(dir.path()).unwrap();
         let rc = run_cli_mode(&store, &["--cli".to_string(), "doctor".to_string()]);
         assert_eq!(rc, 0);
+
+        let doc = build_doctor_json(&store);
+        let sh = doc["source_hash"].as_str().expect("doctor source_hash");
+        let csh = doc["core_source_hash"]
+            .as_str()
+            .expect("doctor core_source_hash");
+        assert_eq!(sh.len(), 64);
+        assert_eq!(csh.len(), 64);
+        assert!(sh.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert!(csh.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(sh, SOURCE_HASH);
+        assert_eq!(csh, engram_core::CORE_SOURCE_HASH);
+        assert!(SOURCE_HASH_MARKER.starts_with(SOURCE_HASH_MARKER_PREFIX));
+        assert!(SOURCE_HASH_MARKER.ends_with('\0'));
     }
 
     #[test]

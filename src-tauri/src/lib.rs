@@ -18,6 +18,26 @@ const MAX_HASHES_PER_NOTE: usize = 8;
 const SELF_WRITE_TTL: Duration = Duration::from_secs(60);
 const PROPOSALS_DEBOUNCE: Duration = Duration::from_millis(150);
 
+/// Deterministic compile-time SHA-256 of the Engram desktop app (`engram-core`, `src-tauri`,
+/// and desktop frontend `src/` excluding `src/mcp-app/`) matching Go `internal/buildinfo`.
+pub const DESKTOP_SOURCE_HASH: &str = env!("ENGRAM_DESKTOP_SOURCE_HASH");
+pub const DESKTOP_SOURCE_HASH_MARKER_PREFIX: &str = "CONNECTOME_SOURCE_HASH=engram-desktop:";
+pub const DESKTOP_SOURCE_HASH_MARKER: &str = concat!(
+    "CONNECTOME_SOURCE_HASH=engram-desktop:",
+    env!("ENGRAM_DESKTOP_SOURCE_HASH"),
+    "\0"
+);
+
+/// Returns `DESKTOP_SOURCE_HASH` while black-boxing `DESKTOP_SOURCE_HASH_MARKER` so release
+/// linkers keep the verbatim PE marker for zero-spawn O(1) freshness checks by `agy-verify`.
+pub fn embedded_desktop_source_hash() -> &'static str {
+    let marker = std::hint::black_box(DESKTOP_SOURCE_HASH_MARKER);
+    marker
+        .strip_prefix(DESKTOP_SOURCE_HASH_MARKER_PREFIX)
+        .and_then(|s| s.strip_suffix('\0'))
+        .unwrap_or(DESKTOP_SOURCE_HASH)
+}
+
 #[derive(Default)]
 struct SelfWriteTracker {
     hashes: HashMap<String, VecDeque<(String, Instant)>>,
@@ -455,6 +475,8 @@ where
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _ = std::hint::black_box(embedded_desktop_source_hash());
+    let _ = std::hint::black_box(engram_core::CORE_SOURCE_HASH);
     let start_hidden = should_start_hidden(std::env::args().skip(1));
     let store = VaultStore::open_default().expect("failed to initialize Engram vault");
     let _ = store.ensure_welcome_seed();
@@ -611,5 +633,17 @@ mod tests {
         assert!(should_start_hidden(["--minimized"]));
         assert!(should_start_hidden(["--start-hidden"]));
         assert!(should_start_hidden(["--foo", "--HIDDEN", "--bar"]));
+    }
+
+    #[test]
+    fn desktop_source_hash_and_pe_marker_are_valid_sha256_hex() {
+        assert_eq!(DESKTOP_SOURCE_HASH.len(), 64);
+        assert!(DESKTOP_SOURCE_HASH
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')));
+        assert_eq!(embedded_desktop_source_hash(), DESKTOP_SOURCE_HASH);
+        assert!(DESKTOP_SOURCE_HASH_MARKER.starts_with(DESKTOP_SOURCE_HASH_MARKER_PREFIX));
+        assert!(DESKTOP_SOURCE_HASH_MARKER.ends_with('\0'));
+        assert_eq!(engram_core::CORE_SOURCE_HASH.len(), 64);
     }
 }

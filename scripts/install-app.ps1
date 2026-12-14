@@ -100,6 +100,15 @@ foreach ($marker in $expectedMarkers) {
 }
 Write-Host ("Verified embedded dist assets in release binary: " + ($expectedMarkers -join ', '))
 
+# Extract compile-time embedded desktop SOURCE_HASH marker directly from the verified release binary
+$sourceHashMatch = [regex]::Match($exeLatin1, 'CONNECTOME_SOURCE_HASH=engram-desktop:([0-9a-f]{64})')
+if (-not $sourceHashMatch.Success) {
+  throw "Embedded CONNECTOME_SOURCE_HASH=engram-desktop:<sha256> marker missing from $ExeSrc."
+}
+$desktopSourceHash = $sourceHashMatch.Groups[1].Value
+$exeSha256 = (Get-FileHash -Algorithm SHA256 -LiteralPath $ExeSrc).Hash.ToLowerInvariant()
+Write-Host "Verified embedded desktop source_hash: $($desktopSourceHash.Substring(0, 12)) ($desktopSourceHash)"
+
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 
 # Clean up any unlocked parked binaries before staging
@@ -133,6 +142,27 @@ if ($parkedOld -and (Test-Path $parkedOld)) {
     Write-Host "Parked running binary at $parkedOld (will be cleaned on next install)."
   }
 }
+
+# Atomically write engram.buildinfo.json sidecar alongside engram.exe for O(1) Connectome freshness checks
+$buildInfoPath = Join-Path $InstallDir 'engram.buildinfo.json'
+$buildInfoTmp = Join-Path $InstallDir "engram.buildinfo.$PID.tmp"
+$cargoVersion = '1.0.0'
+$cargoTomlPath = Join-Path $RepoRoot 'Cargo.toml'
+if (Test-Path -LiteralPath $cargoTomlPath) {
+  $verMatch = [regex]::Match((Get-Content -Raw -LiteralPath $cargoTomlPath), '(?m)^\s*version\s*=\s*"([^"]+)"')
+  if ($verMatch.Success) { $cargoVersion = $verMatch.Groups[1].Value }
+}
+$buildInfoJson = ([ordered]@{
+  schema_version = 1
+  binary         = 'engram.exe'
+  version        = $cargoVersion
+  source_hash    = $desktopSourceHash
+  exe_sha256     = $exeSha256
+  installed_utc  = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ')
+} | ConvertTo-Json -Depth 3) + "`n"
+[System.IO.File]::WriteAllText($buildInfoTmp, $buildInfoJson, [System.Text.UTF8Encoding]::new($false))
+Move-Item -Force -LiteralPath $buildInfoTmp -Destination $buildInfoPath
+Write-Host "Wrote build-parity sidecar: $buildInfoPath"
 
 # Install content-hashed .ico to bypass stale Windows IconCache entries
 $iconHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $IconSrc).Hash.Substring(0, 8).ToLowerInvariant()
