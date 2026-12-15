@@ -81,13 +81,14 @@ fn format_version_line() -> String {
 
 fn main() {
     let cli_args: Vec<String> = std::env::args().skip(1).collect();
-    if cli_args.iter().any(|a| a == "--version" || a == "-V") {
+    let top_flags = scan_top_level_flags(&cli_args);
+    if top_flags.show_version {
         println!("{}", format_version_line());
         return;
     }
 
-    let vault_dir = parse_vault_dir_from_slice(&cli_args);
-    let is_cli = cli_args.iter().any(|a| a == "--cli");
+    let vault_dir = top_flags.vault_dir;
+    let is_cli = top_flags.is_cli;
     if is_cli {
         if let Err(err) = parse_cli_args(&cli_args) {
             eprintln!("[engram-mcp --cli] {err}");
@@ -156,25 +157,56 @@ fn main() {
     }
 }
 
-fn parse_vault_dir_from_slice(args: &[String]) -> Option<PathBuf> {
+#[derive(Debug, Default, PartialEq, Eq)]
+struct TopLevelFlags {
+    show_version: bool,
+    is_cli: bool,
+    vault_dir: Option<PathBuf>,
+}
+
+fn cli_flag_takes_separate_value(arg: &str) -> bool {
+    matches!(
+        arg,
+        "--vault"
+            | "--workspace"
+            | "--note-id"
+            | "--kind"
+            | "--author"
+            | "--content"
+            | "--ref-tags"
+            | "--ref-tag"
+    )
+}
+
+/// Option-value-aware top-level CLI flag scanner. Skips value tokens following
+/// value-taking options (e.g. `--content "--version"` or `--author "--vault=/bad"`)
+/// so user/agent payloads can never hijack `--version`, `--cli`, or `--vault`.
+fn scan_top_level_flags(args: &[String]) -> TopLevelFlags {
+    let mut out = TopLevelFlags::default();
     let mut i = 0usize;
     while i < args.len() {
-        let arg = &args[i];
-        if let Some(val) = arg.strip_prefix("--vault=") {
-            if !val.trim().is_empty() {
-                return Some(PathBuf::from(val.trim()));
+        let arg = args[i].as_str();
+        if arg == "--version" || arg == "-V" {
+            out.show_version = true;
+        } else if arg == "--cli" {
+            out.is_cli = true;
+        } else if let Some(val) = arg.strip_prefix("--vault=") {
+            if out.vault_dir.is_none() && !val.trim().is_empty() {
+                out.vault_dir = Some(PathBuf::from(val.trim()));
             }
         } else if arg == "--vault" {
             if let Some(val) = args.get(i + 1) {
-                if !val.trim().is_empty() {
-                    return Some(PathBuf::from(val.trim()));
+                if out.vault_dir.is_none() && !val.trim().is_empty() {
+                    out.vault_dir = Some(PathBuf::from(val.trim()));
                 }
+                i += 1;
             }
+        } else if cli_flag_takes_separate_value(arg) && i + 1 < args.len() {
             i += 1;
         }
         i += 1;
     }
-    None
+    out
 }
 
 fn parse_proposal_kind_cli(raw: &str) -> Result<ProposalKind, String> {
@@ -617,7 +649,7 @@ fn parse_task_stage_and_priority(raw_text: &str) -> (&'static str, Option<u8>, S
     let mut core_tokens: Vec<String> = Vec::new();
 
     for token in raw_text.split_whitespace() {
-        let trimmed_punct = token.trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?'));
+        let trimmed_punct = token.trim_end_matches(['.', ',', ';', ':', '!', '?']);
         let low = trimmed_punct.to_ascii_lowercase();
 
         if low == "#needle" {
@@ -639,7 +671,7 @@ fn parse_task_stage_and_priority(raw_text: &str) -> (&'static str, Option<u8>, S
             continue;
         }
         if low == "#p0" || low == "[p0]" {
-            priority = Some(priority.map_or(0, |cur| cur.min(0)));
+            priority = Some(0);
             continue;
         }
         if low == "#p1" || low == "[p1]" {
@@ -655,7 +687,7 @@ fn parse_task_stage_and_priority(raw_text: &str) -> (&'static str, Option<u8>, S
         if low.starts_with('[') && low.ends_with(']') && low.len() > 2 {
             let inner = &low[1..low.len() - 1];
             let parts: Vec<&str> = inner
-                .split(|c: char| c == '|' || c == '/' || c == ',')
+                .split(['|', '/', ','])
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .collect();
@@ -666,7 +698,7 @@ fn parse_task_stage_and_priority(raw_text: &str) -> (&'static str, Option<u8>, S
             {
                 for part in parts {
                     match part {
-                        "p0" => priority = Some(priority.map_or(0, |cur| cur.min(0))),
+                        "p0" => priority = Some(0),
                         "p1" => priority = Some(priority.map_or(1, |cur| cur.min(1))),
                         "p2" => priority = Some(priority.map_or(2, |cur| cur.min(2))),
                         "needle" if stage == "untagged" => stage = "needle",
@@ -696,18 +728,44 @@ fn parse_task_stage_and_priority(raw_text: &str) -> (&'static str, Option<u8>, S
     (stage, priority, short_hash)
 }
 
+/// Returns the opening backtick fence run length (`>= 3`) per CommonMark §4.5
+/// (no backticks permitted in the info string, so single-line inline code spans
+/// like ```` ```a``b``` ```` do NOT open a fenced code block).
+fn opening_backtick_fence_len(line: &str) -> Option<usize> {
+    let trimmed = line.trim_start();
+    let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+    if ticks < 3 {
+        return None;
+    }
+    if trimmed.as_bytes()[ticks..].contains(&b'`') {
+        return None;
+    }
+    Some(ticks)
+}
+
+/// Returns `true` if `line` closes an active backtick fence of length `open_len`
+/// (`>= open_len` leading backticks followed solely by optional whitespace).
+fn is_closing_backtick_fence(line: &str, open_len: usize) -> bool {
+    let trimmed = line.trim_start();
+    let ticks = trimmed.bytes().take_while(|&b| b == b'`').count();
+    ticks >= open_len && trimmed[ticks..].trim().is_empty()
+}
+
 fn extract_open_markdown_tasks(body: &str) -> Vec<ParsedMarkdownTask> {
     let mut out = Vec::new();
-    let mut in_fence = false;
+    let mut open_fence_len: Option<usize> = None;
     for (idx, line) in body.lines().enumerate() {
+        if let Some(open_len) = open_fence_len {
+            if is_closing_backtick_fence(line, open_len) {
+                open_fence_len = None;
+            }
+            continue;
+        }
+        if let Some(ticks) = opening_backtick_fence_len(line) {
+            open_fence_len = Some(ticks);
+            continue;
+        }
         let trimmed = line.trim_start();
-        if trimmed.starts_with("```") {
-            in_fence = !in_fence;
-            continue;
-        }
-        if in_fence {
-            continue;
-        }
         let rest = trimmed
             .strip_prefix("- [ ] ")
             .or_else(|| trimmed.strip_prefix("* [ ] "));
@@ -748,7 +806,7 @@ fn contains_hash_marker(haystack_lower: &str, prefix: &str, hash: &str) -> bool 
         let boundary_ok = haystack_lower[after..]
             .chars()
             .next()
-            .map_or(true, |c| !c.is_ascii_hexdigit());
+            .is_none_or(|c| !c.is_ascii_hexdigit());
         if boundary_ok {
             return true;
         }
@@ -773,10 +831,12 @@ fn proposal_status_str(status: ProposalStatus) -> &'static str {
     }
 }
 
+type TaskProposalMatch = Option<(&'static str, String)>;
+
 fn match_task_proposals(
     hash: &str,
     proposals: &[Proposal],
-) -> (Option<(&'static str, String)>, Option<(&'static str, String)>) {
+) -> (TaskProposalMatch, TaskProposalMatch) {
     let mut best_needle: Option<(u8, &str, &'static str, String)> = None;
     let mut best_run: Option<(u8, &str, &'static str, String)> = None;
 
@@ -2443,12 +2503,14 @@ fn pack_summary_list_page(
     for summary in window {
         let val = serde_json::to_value(&summary).unwrap_or(Value::Null);
         packed.push(val);
-        let more_after = offset + packed.len() < total_count;
+        let more_after = offset
+            .checked_add(packed.len())
+            .is_some_and(|next| next < total_count);
         let candidate = build(
             &packed,
             more_after,
             if more_after {
-                Some(offset + packed.len())
+                offset.checked_add(packed.len())
             } else {
                 None
             },
@@ -2456,9 +2518,11 @@ fn pack_summary_list_page(
         if candidate.len() > MAX_INLINE_BYTES {
             packed.pop();
             if packed.is_empty() {
-                let more_after_one = offset + 1 < total_count;
+                let more_after_one = offset
+                    .checked_add(1)
+                    .is_some_and(|next| next < total_count);
                 let next_off = if more_after_one {
-                    Some(offset + 1)
+                    offset.checked_add(1)
                 } else {
                     None
                 };
@@ -2473,10 +2537,12 @@ fn pack_summary_list_page(
         }
     }
 
-    let more_after = offset + packed.len() < total_count;
+    let more_after = offset
+        .checked_add(packed.len())
+        .is_some_and(|next| next < total_count);
     let truncated = hit_cap || item_truncated || more_after;
     let next_offset = if more_after {
-        Some(offset + packed.len())
+        offset.checked_add(packed.len())
     } else {
         None
     };
@@ -2735,9 +2801,9 @@ fn pack_search_results(
     for item in results {
         let val = serde_json::to_value(&item).unwrap_or(Value::Null);
         packed.push(val);
-        let more = hit_cap || has_more_in_db || packed.len() < total_page;
+        let more = has_more_in_db || packed.len() < total_page;
         let next_off = if more {
-            Some(offset + packed.len())
+            offset.checked_add(packed.len())
         } else {
             None
         };
@@ -2747,7 +2813,7 @@ fn pack_search_results(
             if packed.is_empty() {
                 let more_after_one = has_more_in_db || 1 < total_page;
                 let single_next = if more_after_one {
-                    Some(offset + 1)
+                    offset.checked_add(1)
                 } else {
                     None
                 };
@@ -2762,13 +2828,17 @@ fn pack_search_results(
         }
     }
 
-    let more = hit_cap || has_more_in_db || packed.len() < total_page;
+    let more = has_more_in_db || packed.len() < total_page;
     let next_offset = if more {
-        Some(offset + packed.len())
+        offset.checked_add(packed.len())
     } else {
         None
     };
-    build(&packed, more || query_truncated || item_truncated, next_offset)
+    build(
+        &packed,
+        more || hit_cap || query_truncated || item_truncated,
+        next_offset,
+    )
 }
 
 fn pack_read_response(
@@ -2927,7 +2997,7 @@ fn pack_read_response(
 
     if let Some((_cut, encoded, next_off)) = best {
         debug_assert!(encoded.len() <= MAX_INLINE_BYTES);
-        debug_assert!(next_off.map_or(true, |n| n > offset));
+        debug_assert!(next_off.is_none_or(|n| n > offset));
         return encoded;
     }
 
@@ -3700,7 +3770,7 @@ mod tests {
     #[test]
     fn test_engram_ribbon_resource_backward_compat_active_and_cli_propose() {
         let tmp = TempDir::new().unwrap();
-        let store = VaultStore::open(tmp.path().to_path_buf()).unwrap();
+        let store = VaultStore::open(tmp.path()).unwrap();
 
         let live_note = store
             .create_note(
@@ -4832,6 +4902,29 @@ mod tests {
             json!({"query": "Huge Workspace"}),
         ));
         assert_eq!(search_data["count"], 1);
+        assert!(
+            search_data["nextOffset"].is_null(),
+            "single capped search hit with 0 remaining rows must not emit phantom nextOffset"
+        );
+        assert_eq!(search_data["truncated"], true);
+
+        // Extreme offsets (> i64::MAX and u64::MAX) must never wrap negative in SQLite or panic.
+        for huge_off in [(i64::MAX as u64) + 1, u64::MAX] {
+            let huge_search = parse_tool_json(&call_tool(
+                &store,
+                "engram_search",
+                json!({"query": "Huge Workspace", "offset": huge_off}),
+            ));
+            assert_eq!(huge_search["count"], 0);
+            assert!(huge_search["nextOffset"].is_null());
+            let huge_list = parse_tool_json(&call_tool(
+                &store,
+                "engram_list_live",
+                json!({"offset": huge_off}),
+            ));
+            assert_eq!(huge_list["count"], 0);
+            assert!(huge_list["nextOffset"].is_null());
+        }
 
         // 2. Direct pack_read_response tests: oversized title/file_path, proposal squeeze, and non-stalling fallback.
         let make_synth_note = |id: String, title: String, ws: Option<String>, file_path: String, body: String| Note {
@@ -5084,6 +5177,78 @@ mod tests {
                 ]
             ),
             2
+        );
+    }
+
+    #[test]
+    fn scan_top_level_flags_skips_option_values_without_hijack() {
+        // Payload values containing `--version`, `-V`, `--vault=...`, or `--cli` must NOT hijack top-level flags.
+        let args: Vec<String> = vec![
+            "--cli",
+            "propose",
+            "--content",
+            "--version",
+            "--author",
+            "--vault=/evil/hijack",
+            "--workspace",
+            "-V",
+            "--vault",
+            "/real/vault",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let flags = scan_top_level_flags(&args);
+        assert!(!flags.show_version);
+        assert!(flags.is_cli);
+        assert_eq!(flags.vault_dir, Some(PathBuf::from("/real/vault")));
+
+        // Direct `--version` and `-V` flags still work cleanly.
+        assert!(scan_top_level_flags(&["--version".into()]).show_version);
+        assert!(scan_top_level_flags(&["-V".into()]).show_version);
+
+        // Vault directory literally named `--version` or `--cli` does not flip boolean flags.
+        let weird_vault = scan_top_level_flags(&["--vault".into(), "--version".into()]);
+        assert!(!weird_vault.show_version);
+        assert!(!weird_vault.is_cli);
+        assert_eq!(weird_vault.vault_dir, Some(PathBuf::from("--version")));
+
+        // Missing value at end of args does not panic; parse_cli_args rejects it cleanly.
+        let dangling = vec!["--cli".to_string(), "propose".to_string(), "--content".to_string()];
+        let dangling_flags = scan_top_level_flags(&dangling);
+        assert!(dangling_flags.is_cli);
+        assert!(!dangling_flags.show_version);
+        assert!(parse_cli_args(&dangling).is_err());
+    }
+
+    #[test]
+    fn extract_open_markdown_tasks_handles_4_backtick_fences_and_single_line_inline_code() {
+        let body = concat!(
+            "# Plan\n",
+            "````markdown\n",
+            "```bash\n",
+            "echo hi\n",
+            "```\n",
+            "- [ ] hidden-inside-4-backtick-fence\n",
+            "````\n",
+            "- [ ] visible-after-4-backtick-fence\n",
+            "```a``b```\n",
+            "- [ ] visible-after-single-line-inline-code\n",
+            "```rust\n",
+            "```not-a-closing-fence\n",
+            "- [ ] hidden-inside-3-backtick-fence\n",
+            "```   \n",
+            "- [ ] visible-after-3-backtick-fence\n",
+        );
+        let tasks = extract_open_markdown_tasks(body);
+        let texts: Vec<&str> = tasks.iter().map(|t| t.text.as_str()).collect();
+        assert_eq!(
+            texts,
+            vec![
+                "visible-after-4-backtick-fence",
+                "visible-after-single-line-inline-code",
+                "visible-after-3-backtick-fence",
+            ]
         );
     }
 }

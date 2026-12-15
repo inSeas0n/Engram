@@ -19,7 +19,7 @@ export class NoteSaveQueue {
   private readonly onAfterWrite?: () => Promise<void> | void;
   private readonly onSavingChange?: (saving: boolean) => void;
 
-  private pending: { id: string; body: string } | null = null;
+  private readonly pending = new Map<string, string>();
   private timer: ReturnType<typeof setTimeout> | null = null;
   private inFlight: Promise<void> | null = null;
   private readonly deletedIds = new Set<string>();
@@ -32,7 +32,7 @@ export class NoteSaveQueue {
   }
 
   isBusy(): boolean {
-    return this.pending !== null || this.inFlight !== null;
+    return this.pending.size > 0 || this.inFlight !== null;
   }
 
   isDeleted(id: string): boolean {
@@ -41,7 +41,7 @@ export class NoteSaveQueue {
 
   schedule(id: string, body: string): void {
     if (this.deletedIds.has(id)) return;
-    this.pending = { id, body };
+    this.pending.set(id, body);
     this.onSavingChange?.(true);
 
     if (this.timer !== null) {
@@ -49,7 +49,7 @@ export class NoteSaveQueue {
     }
     this.timer = setTimeout(() => {
       this.timer = null;
-      void this.drain();
+      void this.drain().catch(() => {});
     }, this.debounceMs);
   }
 
@@ -67,22 +67,24 @@ export class NoteSaveQueue {
       await this.inFlight;
     }
 
-    if (!this.pending) {
+    if (this.pending.size === 0) {
       this.onSavingChange?.(false);
       return;
     }
 
     const run = (async () => {
       let wroteAny = false;
-      while (this.pending) {
-        const payload = this.pending;
-        this.pending = null;
-        if (this.deletedIds.has(payload.id)) {
+      while (this.pending.size > 0) {
+        const nextEntry = this.pending.entries().next();
+        if (nextEntry.done) break;
+        const [id, body] = nextEntry.value;
+        this.pending.delete(id);
+        if (this.deletedIds.has(id)) {
           continue;
         }
         this.onSavingChange?.(true);
         wroteAny = true;
-        await this.writeNote(payload.id, payload.body);
+        await this.writeNote(id, body);
       }
       if (wroteAny && this.onAfterWrite) {
         await this.onAfterWrite();
@@ -100,7 +102,7 @@ export class NoteSaveQueue {
       if (this.inFlight === run) {
         this.inFlight = null;
       }
-      if (this.pending && this.timer === null) {
+      if (this.pending.size > 0 && this.timer === null) {
         if (runFailed) {
           // Newer edits arrived while the failed write was in flight; schedule one retry
           // instead of leaving them orphaned with `saving = true` forever.
@@ -109,14 +111,14 @@ export class NoteSaveQueue {
             void this.drain().catch(() => {});
           }, this.debounceMs);
         }
-      } else if (!this.pending && this.timer === null) {
+      } else if (this.pending.size === 0 && this.timer === null) {
         this.onSavingChange?.(false);
       }
     }
 
     // If a new edit arrived during `onAfterWrite()` after a clean run, drain it before
     // returning so `flush()` strictly guarantees zero pending or in-flight writes.
-    if (!runFailed && (this.pending || this.inFlight)) {
+    if (!runFailed && (this.pending.size > 0 || this.inFlight)) {
       await this.drain();
     }
   }
@@ -125,18 +127,16 @@ export class NoteSaveQueue {
     // 1. Immediately block any future schedule() or queued drain() writes for this ID.
     this.deletedIds.add(id);
 
-    // 2. Cancel debounced timer and discard any unsaved draft for the note being deleted.
-    if (this.pending?.id === id) {
-      if (this.timer !== null) {
-        clearTimeout(this.timer);
-        this.timer = null;
-      }
-      this.pending = null;
+    // 2. Discard any unsaved draft for the note being deleted; only cancel debounce timer
+    //    if no other note has pending edits.
+    if (this.pending.delete(id) && this.pending.size === 0 && this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
     }
 
-    // 3. Wait for any in-flight save to finish BEFORE unlinking on disk so an in-flight
-    //    write can never finish afterward and resurrect the deleted note.
-    if (this.inFlight) {
+    // 3. Wait for any in-flight (or chained) saves to finish BEFORE unlinking on disk so an
+    //    in-flight write can never finish afterward and resurrect the deleted note.
+    while (this.inFlight) {
       try {
         await this.inFlight;
       } catch {
@@ -145,15 +145,12 @@ export class NoteSaveQueue {
     }
 
     // Re-check in case an edit raced while awaiting inFlight.
-    if (this.pending?.id === id) {
-      if (this.timer !== null) {
-        clearTimeout(this.timer);
-        this.timer = null;
-      }
-      this.pending = null;
+    if (this.pending.delete(id) && this.pending.size === 0 && this.timer !== null) {
+      clearTimeout(this.timer);
+      this.timer = null;
     }
 
-    if (!this.pending && !this.inFlight && this.timer === null) {
+    if (this.pending.size === 0 && !this.inFlight && this.timer === null) {
       this.onSavingChange?.(false);
     }
 

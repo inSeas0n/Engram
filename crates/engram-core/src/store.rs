@@ -1,4 +1,7 @@
-use crate::frontmatter::{derive_preview, derive_title, parse_markdown, serialize_markdown};
+use crate::frontmatter::{
+    derive_preview, derive_title, normalize_line_endings, parse_frontmatter_header, parse_markdown,
+    serialize_markdown, split_closed_frontmatter_prefix, split_frontmatter,
+};
 use crate::types::{
     parse_rfc3339_utc, Note, NoteMeta, NoteSummary, Proposal, ProposalKind, ProposalStatus,
     UpdateNotePatch,
@@ -8,8 +11,8 @@ use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBeha
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, UNIX_EPOCH};
@@ -23,6 +26,15 @@ pub const MAX_PROPOSAL_SOURCE_BYTES: usize = 160;
 pub const PROPOSAL_DISMISS_COOLDOWN_DAYS: i64 = 7;
 pub const PROPOSAL_PENDING_TTL_DAYS: i64 = 14;
 pub const MAX_PENDING_PROPOSALS_PER_NOTE: usize = 25;
+const FRONTMATTER_PEEK_INITIAL_BYTES: usize = 1024;
+const FRONTMATTER_PEEK_MAX_BYTES: usize = 8192;
+
+pub fn is_valid_note_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 static TMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -130,6 +142,7 @@ enum TxNoteState {
     MissingNoWrite,
     MissingCleaned,
     NotLiveNoWrite,
+    NotLiveCleaned,
     InvalidIdNoWrite(String),
     InvalidIdCleaned(String),
 }
@@ -174,11 +187,7 @@ impl VaultStore {
     }
 
     pub fn note_path(&self, id: &str) -> VaultResult<PathBuf> {
-        if id.is_empty()
-            || !id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-        {
+        if !is_valid_note_id(id) {
             return Err(VaultError::InvalidId(id.to_string()));
         }
         Ok(self.root.join(format!("{id}.md")))
@@ -378,16 +387,20 @@ impl VaultStore {
         let mut stats = SyncStats::default();
 
         // 1. Read existing indexed file stats (pure read, no write transaction).
-        let db_rows: HashMap<String, (Option<i64>, Option<i64>, Option<String>)> = {
-            let mut stmt =
-                conn.prepare("SELECT id, file_mtime_ns, file_size, content_sha256 FROM notes")?;
+        //    Query `content_sha256 IS NOT NULL` instead of materializing a 64-byte SHA-256
+        //    String per row in steady state; exact pre-tx SHAs are fetched only for changed IDs.
+        let mut db_rows: HashMap<String, (Option<i64>, Option<i64>, bool, bool)> = {
+            let mut stmt = conn.prepare_cached(
+                "SELECT id, file_mtime_ns, file_size, content_sha256 IS NOT NULL FROM notes",
+            )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     (
                         r.get::<_, Option<i64>>(1)?,
                         r.get::<_, Option<i64>>(2)?,
-                        r.get::<_, Option<String>>(3)?,
+                        r.get::<_, bool>(3)?,
+                        false,
                     ),
                 ))
             })?;
@@ -400,77 +413,81 @@ impl VaultStore {
         };
 
         // 2. Stat-scan *.md files on disk without reading file contents yet.
-        let mut disk_files: HashMap<String, (PathBuf, i64, i64)> = HashMap::new();
+        //    Filter filename stems before touching metadata, and reuse `DirEntry::metadata()`
+        //    (0 extra Win32 syscalls on non-symlink NTFS entries) with zero PathBuf/String allocs
+        //    on steady-state matches.
+        let mut to_read: Vec<(String, PathBuf, i64, i64, fs::Metadata)> = Vec::new();
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
-            let path = entry.path();
-            let Ok(file_meta) = fs::metadata(&path) else {
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
                 continue;
             };
-            if !file_meta.is_file() {
-                continue;
-            }
-            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            let Some(stem) = name_str.strip_suffix(".md") else {
                 continue;
             };
-            if ext != "md" {
+            // Reject hidden, invalid, or traversal stems cleanly without poisoning SQLite.
+            if !is_valid_note_id(stem) {
                 continue;
             }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            let Some(file_meta) = resolve_entry_file_meta(&entry) else {
                 continue;
             };
-            if stem.starts_with('.') {
-                continue;
-            }
-            // Reject invalid or traversal stems cleanly without poisoning SQLite.
-            if self.note_path(stem).is_err() {
-                continue;
-            }
             stats.files_scanned += 1;
             let (mtime_ns, size) = file_stat(&file_meta);
-            disk_files.insert(stem.to_string(), (path, mtime_ns, size));
-        }
-
-        // 3. Identify deleted rows and stat-changed/new files.
-        let mut to_delete: Vec<String> = db_rows
-            .keys()
-            .filter(|id| !disk_files.contains_key(*id))
-            .cloned()
-            .collect();
-
-        let mut to_read: Vec<(String, PathBuf, i64, i64)> = Vec::new();
-        for (stem, (path, mtime_ns, size)) in disk_files {
-            match db_rows.get(&stem) {
-                Some((Some(db_mtime), Some(db_size), Some(_)))
-                    if *db_mtime == mtime_ns && *db_size == size =>
-                {
-                    // Stat matches exactly: zero file read needed.
-                }
-                _ => {
-                    to_read.push((stem, path, mtime_ns, size));
+            if let Some((db_mtime, db_size, has_sha, seen)) = db_rows.get_mut(stem) {
+                *seen = true;
+                if *has_sha && *db_mtime == Some(mtime_ns) && *db_size == Some(size) {
+                    // Stat matches exactly: zero PathBuf alloc, zero String alloc, zero file read.
+                    continue;
                 }
             }
+            to_read.push((stem.to_string(), entry.path(), mtime_ns, size, file_meta));
         }
+
+        // 3. Identify deleted rows (indexed IDs no longer present on disk).
+        let mut to_delete: Vec<String> = db_rows
+            .iter()
+            .filter(|&(_, (_, _, _, seen))| !*seen)
+            .map(|(id, _)| id.clone())
+            .collect();
 
         // Steady-state fast path: 0 file reads, 0 write transactions!
         if to_read.is_empty() && to_delete.is_empty() {
             return Ok(stats);
         }
 
-        // 4. Read only changed/new files and validate `meta.id == stem` via `note_path()`.
+        // Fetch exact pre-tx `content_sha256` strictly for changed/to_read IDs that already
+        // exist in `db_rows`, preserving exact concurrency detection in Step 5.
+        let mut orig_sha_by_id: HashMap<String, Option<String>> = HashMap::new();
+        if !to_read.is_empty() {
+            let mut sha_stmt =
+                conn.prepare_cached("SELECT content_sha256 FROM notes WHERE id = ?1")?;
+            for (stem, _, _, _, _) in &to_read {
+                if db_rows.contains_key(stem) {
+                    let sha: Option<String> = sha_stmt
+                        .query_row(params![stem], |r| r.get(0))
+                        .optional()?
+                        .flatten();
+                    orig_sha_by_id.insert(stem.clone(), sha);
+                }
+            }
+        }
+
+        // 4. Read only changed/new files and validate `meta.id == stem` via `is_valid_note_id()`.
         let mut to_upsert: Vec<PendingUpsert> = Vec::new();
-        for (stem, path, mtime_ns, size) in to_read {
+        for (stem, path, mtime_ns, size, file_meta) in to_read {
             let raw = match fs::read_to_string(&path) {
                 Ok(s) => s,
                 Err(_) => continue,
             };
             stats.files_read += 1;
             let content_sha256 = sha256_hex(raw.as_bytes());
-            let fallback_ts = file_modified_iso(&path);
+            let fallback_ts = metadata_modified_iso(&file_meta);
             let (meta, body) = parse_markdown(&raw, &stem, &fallback_ts);
 
             // Enforce strict filename-stem == frontmatter id and safe path validation.
-            if meta.id != stem || self.note_path(&meta.id).is_err() {
+            if meta.id != stem || !is_valid_note_id(&meta.id) {
                 if db_rows.contains_key(&stem) {
                     to_delete.push(stem);
                 }
@@ -511,7 +528,10 @@ impl VaultStore {
                 .ok()
                 .filter(|m| m.is_file())
                 .map(|m| file_stat(&m));
-            let orig_db = db_rows.get(&item.meta.id).cloned();
+            let orig_db = db_rows.get(&item.meta.id).map(|&(m, s, _, _)| {
+                let sha = orig_sha_by_id.get(&item.meta.id).cloned().flatten();
+                (m, s, sha)
+            });
             let cur_db: Option<(Option<i64>, Option<i64>, Option<String>)> = tx
                 .query_row(
                     "SELECT file_mtime_ns, file_size, content_sha256 FROM notes WHERE id = ?1",
@@ -524,7 +544,9 @@ impl VaultStore {
             if raced {
                 match self.refresh_note_in_tx(&tx, &item.meta.id, item_path)? {
                     TxNoteState::Fresh(_) => stats.upserted += 1,
-                    TxNoteState::MissingCleaned | TxNoteState::InvalidIdCleaned(_) => {
+                    TxNoteState::MissingCleaned
+                    | TxNoteState::NotLiveCleaned
+                    | TxNoteState::InvalidIdCleaned(_) => {
                         stats.deleted += 1;
                     }
                     TxNoteState::NotLiveNoWrite
@@ -555,7 +577,9 @@ impl VaultStore {
                         // reconcile via `refresh_note_in_tx` instead of blindly wiping proposals.
                         match self.refresh_note_in_tx(&tx, id, &path)? {
                             TxNoteState::Fresh(_) => stats.upserted += 1,
-                            TxNoteState::MissingCleaned | TxNoteState::InvalidIdCleaned(_) => {
+                            TxNoteState::MissingCleaned
+                            | TxNoteState::NotLiveCleaned
+                            | TxNoteState::InvalidIdCleaned(_) => {
                                 stats.deleted += 1;
                             }
                             TxNoteState::NotLiveNoWrite
@@ -650,6 +674,10 @@ impl VaultStore {
                         Ok(note)
                     }
                     TxNoteState::NotLiveNoWrite => Err(VaultError::NoteNotLive(id.to_string())),
+                    TxNoteState::NotLiveCleaned => {
+                        tx.commit()?;
+                        Err(VaultError::NoteNotLive(id.to_string()))
+                    }
                     TxNoteState::InvalidIdCleaned(bad) => {
                         tx.commit()?;
                         Err(VaultError::InvalidId(bad))
@@ -673,6 +701,10 @@ impl VaultStore {
                         Ok(note)
                     }
                     TxNoteState::NotLiveNoWrite => Err(VaultError::NoteNotLive(id.to_string())),
+                    TxNoteState::NotLiveCleaned => {
+                        tx.commit()?;
+                        Err(VaultError::NoteNotLive(id.to_string()))
+                    }
                     TxNoteState::InvalidIdCleaned(bad) => {
                         tx.commit()?;
                         Err(VaultError::InvalidId(bad))
@@ -739,6 +771,10 @@ impl VaultStore {
                 return Err(VaultError::NoteNotFound(id.to_string()));
             }
             TxNoteState::NotLiveNoWrite => {
+                return Err(VaultError::NoteNotLive(id.to_string()));
+            }
+            TxNoteState::NotLiveCleaned => {
+                tx.commit()?;
                 return Err(VaultError::NoteNotLive(id.to_string()));
             }
             TxNoteState::InvalidIdNoWrite(bad_id) => {
@@ -893,48 +929,84 @@ impl VaultStore {
         let now = Utc::now();
         let mut results: Vec<Note> = Vec::new();
 
+        let mut peek_buf = [0u8; FRONTMATTER_PEEK_MAX_BYTES];
+
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
+            let file_name = entry.file_name();
+            let Some(name_str) = file_name.to_str() else {
+                continue;
+            };
+            let Some(stem) = name_str.strip_suffix(".md") else {
+                continue;
+            };
+            if !is_valid_note_id(stem) {
+                continue;
+            }
+            let Some(file_meta) = resolve_entry_file_meta(&entry) else {
+                continue;
+            };
             let path = entry.path();
-            let Ok(file_meta) = fs::metadata(&path) else {
+            let Ok(mut file) = File::open(&path) else {
                 continue;
             };
-            if !file_meta.is_file() {
-                continue;
-            }
-            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
-                continue;
-            };
-            if ext != "md" {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if stem.starts_with('.') || self.note_path(stem).is_err() {
-                continue;
-            }
-            let raw = match fs::read_to_string(&path) {
-                Ok(s) => s,
-                Err(_) => continue,
-            };
-            let fallback_ts = file_modified_iso(&path);
-            let (meta, body) = parse_markdown(&raw, stem, &fallback_ts);
-            if meta.id != stem || self.note_path(&meta.id).is_err() {
-                continue;
-            }
-            if !meta.is_live_at(now) {
-                continue;
-            }
-            if let Some(ws) = ws_filter {
-                let matches_ws = meta
-                    .workspace
-                    .as_deref()
-                    .is_some_and(|w| w.eq_ignore_ascii_case(ws));
-                if !matches_ws {
-                    continue;
+
+            let (peek, peek_len) = peek_frontmatter_from_file(&mut file, stem, &mut peek_buf);
+            let (meta, body) = match peek {
+                FrontmatterPeek::NotLiveOrInvalid => continue,
+                FrontmatterPeek::HeaderOnly(peek_meta) => {
+                    if !readonly_meta_matches(&peek_meta, stem, now, ws_filter) {
+                        continue;
+                    }
+                    let Some(raw) =
+                        finish_reading_utf8_file(&mut file, &peek_buf[..peek_len], file_meta.len())
+                    else {
+                        continue;
+                    };
+                    let fallback_ts = metadata_modified_iso(&file_meta);
+                    let (meta, body) = parse_markdown(&raw, stem, &fallback_ts);
+                    if !readonly_meta_matches(&meta, stem, now, ws_filter) {
+                        continue;
+                    }
+                    (meta, body)
                 }
-            }
+                FrontmatterPeek::CompleteFile(raw) => {
+                    let without_bom = raw.trim_start_matches('\u{FEFF}');
+                    let normalized = normalize_line_endings(without_bom);
+                    let Some((header, body_raw)) = split_frontmatter(normalized.as_ref()) else {
+                        continue;
+                    };
+                    let mut meta = parse_frontmatter_header(header, stem, "");
+                    if !readonly_meta_matches(&meta, stem, now, ws_filter) {
+                        continue;
+                    }
+                    if meta.created.is_empty() || meta.updated.is_empty() {
+                        let fallback_ts = metadata_modified_iso(&file_meta);
+                        if meta.created.is_empty() {
+                            meta.created = fallback_ts.clone();
+                        }
+                        if meta.updated.is_empty() {
+                            meta.updated = fallback_ts;
+                        }
+                    }
+                    let body = body_raw.trim_start_matches('\n').to_string();
+                    (meta, body)
+                }
+                FrontmatterPeek::NeedsFullRead => {
+                    let Some(raw) =
+                        finish_reading_utf8_file(&mut file, &peek_buf[..peek_len], file_meta.len())
+                    else {
+                        continue;
+                    };
+                    let fallback_ts = metadata_modified_iso(&file_meta);
+                    let (meta, body) = parse_markdown(&raw, stem, &fallback_ts);
+                    if !readonly_meta_matches(&meta, stem, now, ws_filter) {
+                        continue;
+                    }
+                    (meta, body)
+                }
+            };
+
             let title = derive_title(&body);
             let file_path = path.to_string_lossy().to_string();
             let note = Note {
@@ -1011,6 +1083,10 @@ impl VaultStore {
                         Ok((note, proposals))
                     }
                     TxNoteState::NotLiveNoWrite => Err(VaultError::NoteNotLive(id.to_string())),
+                    TxNoteState::NotLiveCleaned => {
+                        tx.commit()?;
+                        Err(VaultError::NoteNotLive(id.to_string()))
+                    }
                     TxNoteState::InvalidIdCleaned(bad) => {
                         tx.commit()?;
                         Err(VaultError::InvalidId(bad))
@@ -1037,6 +1113,10 @@ impl VaultStore {
                         Ok((note, proposals))
                     }
                     TxNoteState::NotLiveNoWrite => Err(VaultError::NoteNotLive(id.to_string())),
+                    TxNoteState::NotLiveCleaned => {
+                        tx.commit()?;
+                        Err(VaultError::NoteNotLive(id.to_string()))
+                    }
                     TxNoteState::InvalidIdCleaned(bad) => {
                         tx.commit()?;
                         Err(VaultError::InvalidId(bad))
@@ -1247,6 +1327,10 @@ impl VaultStore {
                 return Err(VaultError::NoteNotFound(note_id.to_string()));
             }
             TxNoteState::NotLiveNoWrite => {
+                return Err(VaultError::NoteNotLive(note_id.to_string()));
+            }
+            TxNoteState::NotLiveCleaned => {
+                tx.commit()?;
                 return Err(VaultError::NoteNotLive(note_id.to_string()));
             }
             TxNoteState::InvalidIdNoWrite(bad_id) => {
@@ -1590,11 +1674,41 @@ impl VaultStore {
                 if !path_matches_exact_filename(&path, &format!("{note_id}.md")) {
                     return false;
                 }
-                let Ok(raw) = fs::read_to_string(&path) else {
+                let Ok(file_meta) = fs::metadata(&path) else {
                     return false;
                 };
-                let fallback_ts = file_modified_iso(&path);
-                let (meta, _) = parse_markdown(&raw, &note_id, &fallback_ts);
+                if !file_meta.is_file() {
+                    return false;
+                }
+                let Ok(mut file) = File::open(&path) else {
+                    return false;
+                };
+                let mut peek_buf = [0u8; FRONTMATTER_PEEK_MAX_BYTES];
+                let (peek, peek_len) =
+                    peek_frontmatter_from_file(&mut file, &note_id, &mut peek_buf);
+                let meta = match peek {
+                    FrontmatterPeek::NotLiveOrInvalid => return false,
+                    FrontmatterPeek::HeaderOnly(meta) => meta,
+                    FrontmatterPeek::CompleteFile(raw) => {
+                        let without_bom = raw.trim_start_matches('\u{FEFF}');
+                        let normalized = normalize_line_endings(without_bom);
+                        let Some((header, _)) = split_frontmatter(normalized.as_ref()) else {
+                            return false;
+                        };
+                        parse_frontmatter_header(header, &note_id, "")
+                    }
+                    FrontmatterPeek::NeedsFullRead => {
+                        let Some(raw) = finish_reading_utf8_file(
+                            &mut file,
+                            &peek_buf[..peek_len],
+                            file_meta.len(),
+                        ) else {
+                            return false;
+                        };
+                        let (meta, _) = parse_markdown(&raw, &note_id, "");
+                        meta
+                    }
+                };
                 meta.id == note_id && meta.is_live_at(now)
             });
             if !note_live_on_disk {
@@ -1709,6 +1823,10 @@ impl VaultStore {
             TxNoteState::NotLiveNoWrite => {
                 return Err(VaultError::NoteNotLive(proposal.note_id));
             }
+            TxNoteState::NotLiveCleaned => {
+                tx.commit()?;
+                return Err(VaultError::NoteNotLive(proposal.note_id));
+            }
             TxNoteState::InvalidIdNoWrite(bad_id) => {
                 return Err(VaultError::InvalidId(bad_id));
             }
@@ -1816,17 +1934,27 @@ impl VaultStore {
         match fs::metadata(path) {
             Ok(file_meta) if file_meta.is_file() => {
                 if !path_matches_exact_filename(path, &expected_file_name) {
+                    if has_stale_note_rows(tx, id)? {
+                        delete_note_rows_in_tx(tx, id)?;
+                        return Ok(TxNoteState::MissingCleaned);
+                    }
                     return Ok(TxNoteState::MissingNoWrite);
                 }
 
                 let (mtime_ns, size) = file_stat(&file_meta);
                 let raw = fs::read_to_string(path)?;
                 let content_sha256 = sha256_hex(raw.as_bytes());
-                let fallback_ts = file_modified_iso(path);
+                let fallback_ts = metadata_modified_iso(&file_meta);
                 let (meta, body) = parse_markdown(&raw, id, &fallback_ts);
-                if meta.id != id || self.note_path(&meta.id).is_err() {
-                    // Check liveness BEFORE any SQLite mutation and NEVER leak `meta.id` in errors.
+                if meta.id != id || !is_valid_note_id(&meta.id) {
+                    // Check liveness BEFORE returning error and NEVER leak `meta.id` in errors,
+                    // while purging any previously-indexed stale rows so Private notes can never
+                    // linger in `notes` / `notes_fts` (Wall-5 invariant).
                     if !meta.is_live_at(Utc::now()) {
+                        if has_stale_note_rows(tx, id)? {
+                            delete_note_rows_in_tx(tx, id)?;
+                            return Ok(TxNoteState::NotLiveCleaned);
+                        }
                         return Ok(TxNoteState::NotLiveNoWrite);
                     }
                     if has_stale_note_rows(tx, id)? {
@@ -2204,6 +2332,9 @@ fn search_notes_on_conn(
 ) -> VaultResult<Vec<NoteSummary>> {
     let trimmed = query.trim();
     let clamped_limit = limit.clamp(1, 100);
+    let Ok(sql_offset) = i64::try_from(offset) else {
+        return Ok(Vec::new());
+    };
     if trimmed.is_empty() {
         let all = list_notes_on_conn(conn, workspace, live_only)?;
         return Ok(all.into_iter().skip(offset).take(clamped_limit).collect());
@@ -2234,7 +2365,7 @@ fn search_notes_on_conn(
                 now_us,
                 ws_filter,
                 clamped_limit as i64,
-                offset as i64
+                sql_offset
             ],
             map_note_summary_row,
         );
@@ -2336,10 +2467,9 @@ fn list_notes_on_conn(
     Ok(results)
 }
 
-fn query_note_with_stat(
-    conn: &Connection,
-    id: &str,
-) -> rusqlite::Result<Option<(Note, Option<i64>, Option<i64>, Option<String>)>> {
+type NoteWithStat = (Note, Option<i64>, Option<i64>, Option<String>);
+
+fn query_note_with_stat(conn: &Connection, id: &str) -> rusqlite::Result<Option<NoteWithStat>> {
     conn.query_row(
         "
         SELECT n.id, n.title, n.body, n.live, n.live_until, n.workspace, n.pinned,
@@ -2635,6 +2765,160 @@ fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..idx]
 }
 
+fn resolve_entry_file_meta(entry: &fs::DirEntry) -> Option<fs::Metadata> {
+    let meta = entry.metadata().ok()?;
+    if meta.file_type().is_symlink() {
+        let target_meta = fs::metadata(entry.path()).ok()?;
+        return target_meta.is_file().then_some(target_meta);
+    }
+    meta.is_file().then_some(meta)
+}
+
+fn readonly_meta_matches(
+    meta: &NoteMeta,
+    stem: &str,
+    now: chrono::DateTime<Utc>,
+    ws_filter: Option<&str>,
+) -> bool {
+    if meta.id != stem || !is_valid_note_id(&meta.id) {
+        return false;
+    }
+    if !meta.is_live_at(now) {
+        return false;
+    }
+    if let Some(ws) = ws_filter {
+        let matches_ws = meta
+            .workspace
+            .as_deref()
+            .is_some_and(|w| w.eq_ignore_ascii_case(ws));
+        if !matches_ws {
+            return false;
+        }
+    }
+    true
+}
+
+enum FrontmatterPeek {
+    CompleteFile(String),
+    HeaderOnly(NoteMeta),
+    NeedsFullRead,
+    NotLiveOrInvalid,
+}
+
+enum PrefixInspect {
+    HeaderOnly(NoteMeta),
+    NeedsMorePeek,
+    NotLiveOrInvalid,
+}
+
+fn read_up_to(file: &mut File, buf: &mut [u8]) -> io::Result<(usize, bool)> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match file.read(&mut buf[total..]) {
+            Ok(0) => return Ok((total, true)),
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((total, false))
+}
+
+fn inspect_frontmatter_prefix(bytes: &[u8], stem: &str) -> PrefixInspect {
+    let valid_str = match std::str::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            if err.error_len().is_some() {
+                return PrefixInspect::NotLiveOrInvalid;
+            }
+            match std::str::from_utf8(&bytes[..err.valid_up_to()]) {
+                Ok(s) => s,
+                Err(_) => return PrefixInspect::NotLiveOrInvalid,
+            }
+        }
+    };
+
+    // Drop a lone trailing `\r` so we never split a `\r\n` boundary across the peek window.
+    let safe_str = valid_str.strip_suffix('\r').unwrap_or(valid_str);
+    let without_bom = safe_str.trim_start_matches('\u{FEFF}');
+    if without_bom.is_empty() {
+        return PrefixInspect::NeedsMorePeek;
+    }
+
+    if let Some(first_nl) = without_bom.find(['\n', '\r']) {
+        let first_line = &without_bom[..first_nl];
+        if first_line.trim_end_matches([' ', '\t']) != "---" {
+            return PrefixInspect::NotLiveOrInvalid;
+        }
+    } else {
+        let could_be_opener = matches!(without_bom, "-" | "--")
+            || (without_bom.starts_with("---")
+                && without_bom[3..].bytes().all(|b| b == b' ' || b == b'\t'));
+        return if could_be_opener {
+            PrefixInspect::NeedsMorePeek
+        } else {
+            PrefixInspect::NotLiveOrInvalid
+        };
+    }
+
+    let normalized = normalize_line_endings(without_bom);
+    if let Some(header) = split_closed_frontmatter_prefix(normalized.as_ref()) {
+        let meta = parse_frontmatter_header(header, stem, "");
+        return PrefixInspect::HeaderOnly(meta);
+    }
+
+    PrefixInspect::NeedsMorePeek
+}
+
+fn peek_frontmatter_from_file(
+    file: &mut File,
+    stem: &str,
+    buf: &mut [u8; FRONTMATTER_PEEK_MAX_BYTES],
+) -> (FrontmatterPeek, usize) {
+    let Ok((n1, eof1)) = read_up_to(file, &mut buf[..FRONTMATTER_PEEK_INITIAL_BYTES]) else {
+        return (FrontmatterPeek::NotLiveOrInvalid, 0);
+    };
+    if eof1 {
+        return match std::str::from_utf8(&buf[..n1]) {
+            Ok(s) => (FrontmatterPeek::CompleteFile(s.to_string()), n1),
+            Err(_) => (FrontmatterPeek::NotLiveOrInvalid, n1),
+        };
+    }
+
+    match inspect_frontmatter_prefix(&buf[..n1], stem) {
+        PrefixInspect::HeaderOnly(meta) => return (FrontmatterPeek::HeaderOnly(meta), n1),
+        PrefixInspect::NotLiveOrInvalid => return (FrontmatterPeek::NotLiveOrInvalid, n1),
+        PrefixInspect::NeedsMorePeek => {}
+    }
+
+    let Ok((n2, eof2)) = read_up_to(file, &mut buf[n1..FRONTMATTER_PEEK_MAX_BYTES]) else {
+        return (FrontmatterPeek::NotLiveOrInvalid, n1);
+    };
+    let total = n1 + n2;
+    if eof2 {
+        return match std::str::from_utf8(&buf[..total]) {
+            Ok(s) => (FrontmatterPeek::CompleteFile(s.to_string()), total),
+            Err(_) => (FrontmatterPeek::NotLiveOrInvalid, total),
+        };
+    }
+
+    match inspect_frontmatter_prefix(&buf[..total], stem) {
+        PrefixInspect::HeaderOnly(meta) => (FrontmatterPeek::HeaderOnly(meta), total),
+        PrefixInspect::NotLiveOrInvalid => (FrontmatterPeek::NotLiveOrInvalid, total),
+        PrefixInspect::NeedsMorePeek => (FrontmatterPeek::NeedsFullRead, total),
+    }
+}
+
+fn finish_reading_utf8_file(file: &mut File, prefix: &[u8], expected_len: u64) -> Option<String> {
+    let cap = usize::try_from(expected_len)
+        .unwrap_or(prefix.len())
+        .max(prefix.len());
+    let mut full_bytes = Vec::with_capacity(cap);
+    full_bytes.extend_from_slice(prefix);
+    file.read_to_end(&mut full_bytes).ok()?;
+    String::from_utf8(full_bytes).ok()
+}
+
 fn file_stat(meta: &fs::Metadata) -> (i64, i64) {
     let size = meta.len() as i64;
     let mtime_ns = meta
@@ -2646,9 +2930,8 @@ fn file_stat(meta: &fs::Metadata) -> (i64, i64) {
     (mtime_ns, size)
 }
 
-fn file_modified_iso(path: &Path) -> String {
-    fs::metadata(path)
-        .and_then(|m| m.modified())
+fn metadata_modified_iso(meta: &fs::Metadata) -> String {
+    meta.modified()
         .map(|st| chrono::DateTime::<Utc>::from(st).to_rfc3339())
         .unwrap_or_else(|_| Utc::now().to_rfc3339())
 }
@@ -3597,7 +3880,7 @@ mod tests {
         assert_eq!(snap.live_notes.len(), 2);
         assert_eq!(snap.explicit_note.as_ref().map(|n| n.id.as_str()), Some(live_a.id.as_str()));
         assert_eq!(snap.proposals_by_note.get(&live_a.id).map(Vec::len), Some(1));
-        assert!(snap.proposals_by_note.get(&live_b.id).is_none());
+        assert!(!snap.proposals_by_note.contains_key(&live_b.id));
         assert!(!snap.proposals_by_note.contains_key(&priv_n.id));
         let hits = snap.search_hits.unwrap();
         assert_eq!(hits.len(), 1);
@@ -4498,5 +4781,282 @@ mod tests {
         assert_eq!(gamma_hits[0].id, a.id);
         let beta_hits = store.search_notes("beta_unique", None, true, 10).unwrap();
         assert!(beta_hits.is_empty());
+    }
+
+    #[test]
+    fn wall5_mismatched_id_non_live_edit_purges_stale_rows_and_stops_write_thrash() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VaultStore::open(tmp.path()).unwrap();
+
+        let created = store
+            .create_note(
+                Some("# Secret Switch\n\nsensitive_token_wall5_xyz".into()),
+                Some("Research".into()),
+                true,
+            )
+            .unwrap();
+        assert_eq!(store.list_notes(None, true).unwrap().len(), 1);
+
+        // Externally overwrite the previously-Live file with a mismatched `id` AND `live: false`.
+        let note_path = tmp.path().join(format!("{}.md", created.id));
+        fs::write(
+            &note_path,
+            "---\nid: other-mismatched-id\nlive: false\n---\n# Now Private\n\nprivate_secret_body\n",
+        )
+        .unwrap();
+
+        // First sync must purge the stale Live row + notes_fts entry + proposals.
+        let s1 = store.sync_from_disk_stats().unwrap();
+        assert_eq!(s1.deleted, 1, "stale previously-Live row must be purged on mismatched non-Live edit");
+        assert!(store.list_notes(None, true).unwrap().is_empty());
+        assert!(store.search_notes("sensitive_token_wall5_xyz", None, true, 10).unwrap().is_empty());
+        assert!(store.search_notes("private_secret_body", None, true, 10).unwrap().is_empty());
+
+        // Second sync must be strictly steady-state (0 write transactions, 0 deletions).
+        let s2 = store.sync_from_disk_stats().unwrap();
+        assert_eq!(s2.write_tx_count, 0, "must not thrash IMMEDIATE write tx after cleanup");
+        assert_eq!(s2.deleted, 0);
+
+        // Hard-negative: direct read on the mismatched non-Live file still returns NoteNotLive
+        // without leaking `other-mismatched-id`.
+        match store.get_note(&created.id) {
+            Err(VaultError::NoteNotLive(reported_id)) => {
+                assert_eq!(reported_id, created.id);
+                assert!(!reported_id.contains("other-mismatched-id"));
+            }
+            other => panic!("expected NoteNotLive, got {other:?}"),
+        }
+
+        // Regression: search_notes_with_offset with offset > i64::MAX must return empty (never wrap negative).
+        let live2 = store
+            .create_note(Some("# Offset Probe\n\noffset_probe_token".into()), None, true)
+            .unwrap();
+        assert_eq!(
+            store
+                .search_notes_with_offset("offset_probe_token", None, true, 10, 0)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            store
+                .search_notes_with_offset("offset_probe_token", None, true, 10, usize::MAX)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            store
+                .search_notes_with_offset(
+                    "offset_probe_token",
+                    None,
+                    true,
+                    10,
+                    (i64::MAX as usize) + 1
+                )
+                .unwrap()
+                .is_empty()
+        );
+        let _ = live2;
+    }
+
+    #[test]
+    fn readonly_frontmatter_peek_handles_large_yaml_unclosed_and_parity() {
+        let ro_dir = TempDir::new().unwrap();
+
+        // 1. Live note with >10 KiB custom YAML frontmatter (past the 8 KiB peek cap) -> MUST still be returned via full-read fallback.
+        let mut huge_yaml = String::from("---\nid: \"live-huge-yaml\"\nlive: true\nworkspace: \"Research\"\ncreated: \"2026-12-15T00:00:00Z\"\nupdated: \"2026-12-15T00:00:00Z\"\ncustom_notes:\n");
+        for i in 0..220 {
+            huge_yaml.push_str(&format!(
+                "  - item_{i:03}_padding_to_exceed_8192_byte_frontmatter_peek_cap\n"
+            ));
+        }
+        assert!(huge_yaml.len() > FRONTMATTER_PEEK_MAX_BYTES + 1024);
+        huge_yaml.push_str("---\n\n# Huge YAML Live\n\nBody after >8 KiB frontmatter.\n");
+        fs::write(ro_dir.path().join("live-huge-yaml.md"), &huge_yaml).unwrap();
+
+        // 2. Private note with >16 KiB body -> skipped without leakage.
+        let priv_body = "secret_private_token ".repeat(1000);
+        fs::write(
+            ro_dir.path().join("priv-big.md"),
+            format!("---\nid: \"priv-big\"\nlive: false\nworkspace: \"Research\"\n---\n\n# Private\n\n{priv_body}\n"),
+        )
+        .unwrap();
+
+        // 3. Unclosed frontmatter with `live: true` inside and >10 KiB body -> MUST fail closed.
+        let unclosed = format!(
+            "---\nid: \"unclosed-live\"\nlive: true\nworkspace: \"Research\"\n# no closing fence\n{}\n",
+            "padding_line\n".repeat(900)
+        );
+        fs::write(ro_dir.path().join("unclosed-live.md"), &unclosed).unwrap();
+
+        // 4. Live note with UTF-8 BOM, CRLF endings, and multi-byte UTF-8 straddling byte 1024 and 8192 boundaries.
+        let mut utf8_body = String::new();
+        while utf8_body.len() < 9500 {
+            utf8_body.push_str("héllo-世界-🚀-");
+        }
+        let bom_crlf = format!(
+            "\u{FEFF}---\r\nid: \"live-bom-crlf\"\r\nlive: true\r\nworkspace: \"Research\"\r\n---\r\n\r\n# BOM CRLF Note\r\n\r\n{utf8_body}\r\n"
+        );
+        fs::write(ro_dir.path().join("live-bom-crlf.md"), &bom_crlf).unwrap();
+
+        // 5. Small (<1 KiB) Live note without explicit created/updated -> fallback_ts populated from metadata.
+        fs::write(
+            ro_dir.path().join("live-small.md"),
+            "---\nid: \"live-small\"\nlive: true\nworkspace: \"Engram\"\n---\n\n# Small Live\n\nTiny.\n",
+        )
+        .unwrap();
+
+        // 6. Live note with mismatched frontmatter id -> rejected.
+        fs::write(
+            ro_dir.path().join("mismatch-stem.md"),
+            "---\nid: \"different-id\"\nlive: true\nworkspace: \"Research\"\n---\n\n# Mismatch\n",
+        )
+        .unwrap();
+
+        // 7. Plain Markdown file without frontmatter -> fails closed immediately.
+        fs::write(
+            ro_dir.path().join("no-frontmatter.md"),
+            format!("# No Frontmatter\n\n{}\n", "text ".repeat(2500)),
+        )
+        .unwrap();
+
+        // 8. Live note whose frontmatter has invalid UTF-8 in the body -> skipped just like fs::read_to_string.
+        let mut bad_utf8 = b"---\nid: \"live-bad-utf8\"\nlive: true\nworkspace: \"Research\"\n---\n\n# Bad\n".to_vec();
+        bad_utf8.extend(std::iter::repeat_n(b'a', 2000));
+        bad_utf8.push(0xFF);
+        fs::write(ro_dir.path().join("live-bad-utf8.md"), &bad_utf8).unwrap();
+
+        let ro_store = VaultStore::open_readonly(ro_dir.path());
+        let all_live = ro_store.list_live_full_notes_readonly(None).unwrap();
+        let mut ids: Vec<&str> = all_live.iter().map(|n| n.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, vec!["live-bom-crlf", "live-huge-yaml", "live-small"]);
+
+        let research_live = ro_store
+            .list_live_full_notes_readonly(Some("research"))
+            .unwrap();
+        let mut res_ids: Vec<&str> = research_live.iter().map(|n| n.id.as_str()).collect();
+        res_ids.sort_unstable();
+        assert_eq!(res_ids, vec!["live-bom-crlf", "live-huge-yaml"]);
+
+        let small = all_live.iter().find(|n| n.id == "live-small").unwrap();
+        assert!(!small.created.is_empty());
+        assert!(!small.updated.is_empty());
+
+        let bom = all_live.iter().find(|n| n.id == "live-bom-crlf").unwrap();
+        assert!(!bom.body.contains('\r'));
+        assert!(bom.body.contains("héllo-世界-🚀-"));
+
+        // Zero DB or WAL files created during readonly scan.
+        assert!(!ro_dir.path().join(INDEX_DB_NAME).exists());
+        assert!(!ro_dir.path().join(".index.db-wal").exists());
+    }
+
+    #[test]
+    #[ignore = "manual release micro-benchmark for 500-note readonly/sync/frontmatter hot paths"]
+    fn bench_readonly_and_sync_500_notes() {
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        let ro_dir = TempDir::new().unwrap();
+        let sync_dir = TempDir::new().unwrap();
+
+        let body_chunk = "## Section\n\nDeterministic benchmark paragraph with markdown syntax, `inline_code`, and - [ ] open task items.\n\n";
+        let mut big_body = String::with_capacity(16 * 1024 + 256);
+        while big_body.len() < 16 * 1024 {
+            big_body.push_str(body_chunk);
+        }
+
+        for i in 0..500usize {
+            let is_live = i < 10;
+            let id = if is_live {
+                format!("live-{i:02}")
+            } else {
+                format!("priv-{i:03}")
+            };
+            let ws = if i % 2 == 0 { "Research" } else { "Engram" };
+            let raw = format!(
+                "---\nid: \"{id}\"\nlive: {is_live}\nworkspace: \"{ws}\"\npinned: false\ncreated: \"2026-12-15T00:00:00Z\"\nupdated: \"2026-12-15T00:00:00Z\"\n---\n\n# Note {id}\n\n{big_body}"
+            );
+            fs::write(ro_dir.path().join(format!("{id}.md")), &raw).unwrap();
+            fs::write(sync_dir.path().join(format!("{id}.md")), &raw).unwrap();
+        }
+
+        let ro_store = VaultStore::open_readonly(ro_dir.path());
+        let sync_store = VaultStore::open(sync_dir.path()).unwrap();
+        let initial_sync = sync_store.sync_from_disk_stats().unwrap();
+        assert_eq!(initial_sync.files_scanned, 500);
+
+        // Warmup
+        for _ in 0..5 {
+            let live = ro_store.list_live_full_notes_readonly(None).unwrap();
+            assert_eq!(live.len(), 10);
+            let s = sync_store.sync_from_disk_stats().unwrap();
+            assert_eq!(s.files_scanned, 500);
+            assert_eq!(s.files_read, 0);
+            assert_eq!(s.write_tx_count, 0);
+        }
+        assert!(
+            !ro_dir.path().join(INDEX_DB_NAME).exists(),
+            "readonly scan must never create .index.db"
+        );
+
+        let mut ro_us: Vec<u128> = Vec::with_capacity(25);
+        for _ in 0..25 {
+            let t0 = Instant::now();
+            let live = ro_store.list_live_full_notes_readonly(None).unwrap();
+            let dt = t0.elapsed().as_micros();
+            assert_eq!(black_box(live).len(), 10);
+            ro_us.push(dt);
+        }
+
+        let mut sync_us: Vec<u128> = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t0 = Instant::now();
+            let stats = sync_store.sync_from_disk_stats().unwrap();
+            let dt = t0.elapsed().as_micros();
+            assert_eq!(black_box(stats).files_read, 0);
+            assert_eq!(stats.write_tx_count, 0);
+            sync_us.push(dt);
+        }
+
+        let sample_raw = fs::read_to_string(ro_dir.path().join("live-00.md")).unwrap();
+        let mut fm_us: Vec<u128> = Vec::with_capacity(50);
+        for _ in 0..50 {
+            let t0 = Instant::now();
+            for _ in 0..100 {
+                let (meta, body) = parse_markdown(
+                    black_box(&sample_raw),
+                    "live-00",
+                    "2026-12-15T00:00:00Z",
+                );
+                let ser = serialize_markdown(black_box(&meta), black_box(&body));
+                black_box(ser);
+            }
+            fm_us.push(t0.elapsed().as_micros());
+        }
+
+        ro_us.sort_unstable();
+        sync_us.sort_unstable();
+        fm_us.sort_unstable();
+        let ro_med = ro_us[ro_us.len() / 2];
+        let ro_mean = ro_us.iter().sum::<u128>() / ro_us.len() as u128;
+        let sync_med = sync_us[sync_us.len() / 2];
+        let sync_mean = sync_us.iter().sum::<u128>() / sync_us.len() as u128;
+        let fm_med = fm_us[fm_us.len() / 2];
+        let fm_mean = fm_us.iter().sum::<u128>() / fm_us.len() as u128;
+
+        println!(
+            "BENCH_500_NOTES readonly_list_live_us: min={} median={} mean={}",
+            ro_us[0], ro_med, ro_mean
+        );
+        println!(
+            "BENCH_500_NOTES steady_sync_us: min={} median={} mean={}",
+            sync_us[0], sync_med, sync_mean
+        );
+        println!(
+            "BENCH_500_NOTES frontmatter_100x_lf_us: min={} median={} mean={}",
+            fm_us[0], fm_med, fm_mean
+        );
     }
 }

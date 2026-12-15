@@ -1,7 +1,8 @@
 import React from "react";
+import { isClosingBacktickFence, openingBacktickFenceLen } from "./helpers";
 import { normalizeLocalFileUri } from "./uri";
 
-export { normalizeLocalFileUri };
+export { isClosingBacktickFence, normalizeLocalFileUri, openingBacktickFenceLen };
 
 export interface LinkHandlers {
   onOpenFile: (fileUri: string, displayLabel: string) => void;
@@ -178,10 +179,11 @@ export function SafeMarkdown<T extends InlineTaskMeta = InlineTaskMeta>({
 
   while (i < lines.length) {
     const line = lines[i];
-    if (line.trim().startsWith("```")) {
+    const fenceLen = openingBacktickFenceLen(line);
+    if (fenceLen !== null) {
       const codeLines: string[] = [];
       i++;
-      while (i < lines.length && !lines[i].trim().startsWith("```")) {
+      while (i < lines.length && !isClosingBacktickFence(lines[i], fenceLen)) {
         codeLines.push(lines[i]);
         i++;
       }
@@ -340,7 +342,7 @@ export function SafeMarkdown<T extends InlineTaskMeta = InlineTaskMeta>({
     while (
       i < lines.length &&
       lines[i].trim() !== "" &&
-      !lines[i].trim().startsWith("```") &&
+      openingBacktickFenceLen(lines[i]) === null &&
       !/^#{1,3}\s+/.test(lines[i]) &&
       !lines[i].trimStart().startsWith("> ") &&
       !/^\s*[-*]\s+/.test(lines[i])

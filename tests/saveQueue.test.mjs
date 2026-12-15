@@ -221,3 +221,123 @@ test('newer pending edit queued during a failed write is not orphaned', async ()
   assert.equal(queue.isBusy(), false);
   assert.equal(savingEvents.at(-1), false);
 });
+
+test('scheduling edits across two notes preserves both drafts without clobbering', async () => {
+  const writes = [];
+  const queue = new NoteSaveQueue({
+    debounceMs: 60,
+    writeNote: async (id, body) => {
+      writes.push({ id, body });
+    },
+  });
+
+  queue.schedule('n1', 'draft-a-v1');
+  queue.schedule('n1', 'draft-a-v2');
+  queue.schedule('n2', 'draft-b-v1');
+  await queue.flush();
+
+  assert.deepEqual(writes, [
+    { id: 'n1', body: 'draft-a-v2' },
+    { id: 'n2', body: 'draft-b-v1' },
+  ]);
+  assert.equal(queue.isBusy(), false);
+});
+
+test('debounced write failure does not trigger unhandledRejection and clears saving state', async () => {
+  const unhandled = [];
+  const onUnhandled = (reason) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  const savingEvents = [];
+  try {
+    const queue = new NoteSaveQueue({
+      debounceMs: 10,
+      writeNote: async () => {
+        throw new Error('simulated transient lock');
+      },
+      onSavingChange: (s) => savingEvents.push(s),
+    });
+
+    queue.schedule('n1', 'body');
+    await new Promise((r) => setTimeout(r, 50));
+    assert.equal(unhandled.length, 0, 'debounced drain rejection must be caught');
+    assert.equal(queue.isBusy(), false);
+    assert.equal(savingEvents.at(-1), false);
+  } finally {
+    process.off('unhandledRejection', onUnhandled);
+  }
+});
+
+test('deleteNote waits across chained in-flight writes and preserves sibling pending drafts', async () => {
+  const events = [];
+  let releaseAfterWrite;
+  const afterWriteGate = new Promise((resolve) => {
+    releaseAfterWrite = resolve;
+  });
+  let afterWriteEntered;
+  const afterWriteReady = new Promise((resolve) => {
+    afterWriteEntered = resolve;
+  });
+  let releaseSecond;
+  const secondGate = new Promise((resolve) => {
+    releaseSecond = resolve;
+  });
+  let secondStarted;
+  const secondReady = new Promise((resolve) => {
+    secondStarted = resolve;
+  });
+  let afterCount = 0;
+
+  const queue = new NoteSaveQueue({
+    debounceMs: 50,
+    writeNote: async (id, body) => {
+      events.push(`write:start:${id}:${body}`);
+      if (id === 'n2' && body === 'second') {
+        secondStarted();
+        await secondGate;
+      }
+      events.push(`write:end:${id}:${body}`);
+    },
+    onAfterWrite: async () => {
+      afterCount += 1;
+      if (afterCount === 1) {
+        afterWriteEntered();
+        await afterWriteGate;
+      }
+    },
+  });
+
+  queue.schedule('n1', 'first');
+  const d1 = queue.drain();
+  await afterWriteReady;
+
+  queue.schedule('n2', 'second');
+  const d2 = queue.drain();
+  let deletedDone = false;
+  const delPromise = queue
+    .deleteNote('n1', async (id) => {
+      events.push(`delete:${id}`);
+    })
+    .then(() => {
+      deletedDone = true;
+    });
+
+  releaseAfterWrite();
+  await secondReady;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(
+    deletedDone,
+    false,
+    'deleteNote must wait until chained in-flight write finishes',
+  );
+
+  releaseSecond();
+  await Promise.all([d1, d2, delPromise]);
+  assert.equal(deletedDone, true);
+  assert.deepEqual(events, [
+    'write:start:n1:first',
+    'write:end:n1:first',
+    'write:start:n2:second',
+    'write:end:n2:second',
+    'delete:n1',
+  ]);
+});

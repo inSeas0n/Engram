@@ -144,3 +144,32 @@ export function clearSelectedNoteOnNotLiveError<
     cleared: true,
   };
 }
+
+/**
+ * Returns the opening backtick fence run length (`>= 3`) per CommonMark §4.5
+ * (no backticks allowed in the info string, so single-line inline code spans
+ * like ```` ```a``b``` ```` do NOT open a fenced code block).
+ */
+export function openingBacktickFenceLen(line: string): number | null {
+  const trimmed = line.trimStart();
+  let ticks = 0;
+  while (ticks < trimmed.length && trimmed.charCodeAt(ticks) === 96 /* '`' */) {
+    ticks++;
+  }
+  if (ticks < 3) return null;
+  if (trimmed.slice(ticks).includes("`")) return null;
+  return ticks;
+}
+
+/**
+ * Returns `true` if `line` closes an active backtick fence of length `openLen`
+ * (`>= openLen` leading backticks followed solely by optional whitespace).
+ */
+export function isClosingBacktickFence(line: string, openLen: number): boolean {
+  const trimmed = line.trimStart();
+  let ticks = 0;
+  while (ticks < trimmed.length && trimmed.charCodeAt(ticks) === 96 /* '`' */) {
+    ticks++;
+  }
+  return ticks >= openLen && trimmed.slice(ticks).trim() === "";
+}

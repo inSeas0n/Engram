@@ -7,7 +7,9 @@ import {
   fenceNotePayload,
   fenceTaskPayload,
   fenceWhisperPayload,
+  isClosingBacktickFence,
   isNotLiveErrorText,
+  openingBacktickFenceLen,
   truncateCodePoints,
 } from "../src/mcp-app/helpers.ts";
 import { normalizeLocalFileUri } from "../src/mcp-app/uri.ts";
@@ -152,4 +154,19 @@ test("normalizeLocalFileUri validates Windows drive paths, encodes spaces, strip
   for (const bad of rejected) {
     assert.equal(normalizeLocalFileUri(bad), null, `expected rejection for: ${JSON.stringify(bad)}`);
   }
+});
+
+test("backtick fence helpers match CommonMark 4+ backtick fences and reject single-line inline code", () => {
+  assert.equal(openingBacktickFenceLen("```rust"), 3);
+  assert.equal(openingBacktickFenceLen("````markdown"), 4);
+  assert.equal(openingBacktickFenceLen("  `````"), 5);
+  assert.equal(openingBacktickFenceLen("``not-a-fence"), null);
+  assert.equal(openingBacktickFenceLen("```a``b```"), null);
+  assert.equal(openingBacktickFenceLen("````inline````"), null);
+
+  assert.equal(isClosingBacktickFence("```", 4), false);
+  assert.equal(isClosingBacktickFence("```bash", 3), false);
+  assert.equal(isClosingBacktickFence("````   ", 4), true);
+  assert.equal(isClosingBacktickFence("`````", 4), true);
+  assert.equal(isClosingBacktickFence("```", 3), true);
 });

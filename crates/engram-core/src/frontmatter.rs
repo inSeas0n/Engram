@@ -1,105 +1,144 @@
 use crate::types::{parse_rfc3339_utc, NoteMeta};
+use std::borrow::Cow;
 use std::collections::HashSet;
+use std::fmt::Write as _;
+
+/// Normalize `\r\n` and standalone `\r` line endings to `\n`, borrowing with zero
+/// heap allocations when the input is already pure LF (no `\r` bytes).
+pub(crate) fn normalize_line_endings(s: &str) -> Cow<'_, str> {
+    let bytes = s.as_bytes();
+    let Some(first_cr) = bytes.iter().position(|&b| b == b'\r') else {
+        return Cow::Borrowed(s);
+    };
+    let mut out = String::with_capacity(s.len());
+    let mut start = 0usize;
+    let mut i = first_cr;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(&s[start..i]);
+            out.push('\n');
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
+    }
+    Cow::Owned(out)
+}
+
+/// Parse a normalized YAML frontmatter header slice (between opening and closing `---`).
+/// Fails CLOSED (`live: false`, `live_until: None`) on duplicate keys or malformed lines.
+pub(crate) fn parse_frontmatter_header(
+    header: &str,
+    fallback_id: &str,
+    fallback_ts: &str,
+) -> NoteMeta {
+    let mut id = fallback_id.to_string();
+    let mut live = false;
+    let mut live_until: Option<String> = None;
+    let mut workspace: Option<String> = None;
+    let mut pinned = false;
+    let mut created = fallback_ts.to_string();
+    let mut updated = fallback_ts.to_string();
+    let mut malformed = false;
+    let mut seen_keys: HashSet<&str> = HashSet::new();
+
+    for line in header.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Indented lines belong to nested YAML maps, sequences, or block scalars (`|` / `>`).
+        // Never strip indentation and treat them as top-level keys (`live`, `live_until`, `id`).
+        if line.starts_with(' ') || line.starts_with('\t') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            if key.is_empty() {
+                malformed = true;
+                continue;
+            }
+            let canonical_key = match key {
+                "liveUntil" => "live_until",
+                other => other,
+            };
+            if !seen_keys.insert(canonical_key) {
+                // Duplicate top-level key (or live_until/liveUntil alias pair) -> fail closed.
+                malformed = true;
+                continue;
+            }
+            let raw_val = v.trim();
+            let Some(val) = unquote_yaml_checked(raw_val) else {
+                malformed = true;
+                continue;
+            };
+            match canonical_key {
+                "id" if !val.is_empty() => id = val,
+                "live" => match parse_bool_checked(&val) {
+                    Some(b) => live = b,
+                    None => malformed = true,
+                },
+                "live_until" => {
+                    if !val.is_empty() && val != "null" && val != "~" {
+                        if parse_rfc3339_utc(&val).is_some() {
+                            live_until = Some(val);
+                        } else {
+                            live_until = None;
+                        }
+                    } else {
+                        live_until = None;
+                    }
+                }
+                "pinned" => pinned = parse_bool(&val, false),
+                "workspace" => {
+                    if !val.is_empty() && val != "null" && val != "~" {
+                        workspace = Some(val);
+                    }
+                }
+                "created" if !val.is_empty() => created = val,
+                "updated" if !val.is_empty() => updated = val,
+                _ => {}
+            }
+        } else {
+            // Non-indented line without key:value separator means corrupted frontmatter -> fail closed.
+            malformed = true;
+        }
+    }
+
+    if malformed {
+        live = false;
+        live_until = None;
+    }
+
+    NoteMeta {
+        id,
+        live,
+        live_until,
+        workspace,
+        pinned,
+        created,
+        updated,
+    }
+}
 
 /// Parse a Markdown document with optional minimal YAML frontmatter.
 /// Fails CLOSED (`live: false`, `live_until: None`) on missing, unclosed, or malformed frontmatter.
 pub fn parse_markdown(raw: &str, fallback_id: &str, fallback_ts: &str) -> (NoteMeta, String) {
     let without_bom = raw.trim_start_matches('\u{FEFF}');
-    let normalized = without_bom.replace("\r\n", "\n").replace('\r', "\n");
+    let normalized = normalize_line_endings(without_bom);
 
-    if let Some((header, body_raw)) = split_frontmatter(&normalized) {
+    if let Some((header, body_raw)) = split_frontmatter(normalized.as_ref()) {
         let body = body_raw.trim_start_matches('\n').to_string();
-
-        let mut id = fallback_id.to_string();
-        let mut live = false;
-        let mut live_until: Option<String> = None;
-        let mut workspace: Option<String> = None;
-        let mut pinned = false;
-        let mut created = fallback_ts.to_string();
-        let mut updated = fallback_ts.to_string();
-        let mut malformed = false;
-        let mut seen_keys: HashSet<&str> = HashSet::new();
-
-        for line in header.lines() {
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            // Indented lines belong to nested YAML maps, sequences, or block scalars (`|` / `>`).
-            // Never strip indentation and treat them as top-level keys (`live`, `live_until`, `id`).
-            if line.starts_with(' ') || line.starts_with('\t') {
-                continue;
-            }
-            if let Some((k, v)) = line.split_once(':') {
-                let key = k.trim();
-                if key.is_empty() {
-                    malformed = true;
-                    continue;
-                }
-                let canonical_key = match key {
-                    "liveUntil" => "live_until",
-                    other => other,
-                };
-                if !seen_keys.insert(canonical_key) {
-                    // Duplicate top-level key (or live_until/liveUntil alias pair) -> fail closed.
-                    malformed = true;
-                    continue;
-                }
-                let raw_val = v.trim();
-                let Some(val) = unquote_yaml_checked(raw_val) else {
-                    malformed = true;
-                    continue;
-                };
-                match canonical_key {
-                    "id" if !val.is_empty() => id = val,
-                    "live" => match parse_bool_checked(&val) {
-                        Some(b) => live = b,
-                        None => malformed = true,
-                    },
-                    "live_until" => {
-                        if !val.is_empty() && val != "null" && val != "~" {
-                            if parse_rfc3339_utc(&val).is_some() {
-                                live_until = Some(val);
-                            } else {
-                                live_until = None;
-                            }
-                        } else {
-                            live_until = None;
-                        }
-                    }
-                    "pinned" => pinned = parse_bool(&val, false),
-                    "workspace" => {
-                        if !val.is_empty() && val != "null" && val != "~" {
-                            workspace = Some(val);
-                        }
-                    }
-                    "created" if !val.is_empty() => created = val,
-                    "updated" if !val.is_empty() => updated = val,
-                    _ => {}
-                }
-            } else {
-                // Non-indented line without key:value separator means corrupted frontmatter -> fail closed.
-                malformed = true;
-            }
-        }
-
-        if malformed {
-            live = false;
-            live_until = None;
-        }
-
-        return (
-            NoteMeta {
-                id,
-                live,
-                live_until,
-                workspace,
-                pinned,
-                created,
-                updated,
-            },
-            body,
-        );
+        let meta = parse_frontmatter_header(header, fallback_id, fallback_ts);
+        return (meta, body);
     }
 
     (
@@ -112,15 +151,12 @@ pub fn parse_markdown(raw: &str, fallback_id: &str, fallback_ts: &str) -> (NoteM
             created: fallback_ts.to_string(),
             updated: fallback_ts.to_string(),
         },
-        normalized,
+        normalized.into_owned(),
     )
 }
 
-fn split_frontmatter(normalized: &str) -> Option<(&str, &str)> {
-    let (first_line, after_first) = match normalized.find('\n') {
-        Some(idx) => (&normalized[..idx], &normalized[idx + 1..]),
-        None => return None,
-    };
+pub(crate) fn split_frontmatter(normalized: &str) -> Option<(&str, &str)> {
+    let (first_line, after_first) = normalized.split_once('\n')?;
     if first_line.trim_end_matches([' ', '\t']) != "---" {
         return None;
     }
@@ -150,19 +186,42 @@ fn split_frontmatter(normalized: &str) -> Option<(&str, &str)> {
     None
 }
 
+/// Like `split_frontmatter`, but for a non-EOF prefix buffer: only matches a closing `---`
+/// line that is definitively terminated by `\n` inside the prefix (so a partial line at the
+/// end of the peek window can never falsely close frontmatter).
+pub(crate) fn split_closed_frontmatter_prefix(normalized: &str) -> Option<&str> {
+    let (first_line, after_first) = normalized.split_once('\n')?;
+    if first_line.trim_end_matches([' ', '\t']) != "---" {
+        return None;
+    }
+
+    let mut offset = 0usize;
+    while offset < after_first.len() {
+        let rem = &after_first[offset..];
+        let rel = rem.find('\n')?;
+        let line = &rem[..rel];
+        if line.trim_end_matches([' ', '\t']) == "---" {
+            return Some(&after_first[..offset]);
+        }
+        offset += rel + 1;
+    }
+
+    None
+}
+
 /// Serialize metadata + Markdown body cleanly with stable YAML frontmatter.
 pub fn serialize_markdown(meta: &NoteMeta, body: &str) -> String {
     let mut out = String::with_capacity(body.len() + 224);
     out.push_str("---\n");
-    out.push_str(&format!("id: {}\n", quote_yaml(&meta.id)));
-    out.push_str(&format!("live: {}\n", meta.live));
+    let _ = writeln!(out, "id: {}", quote_yaml(&meta.id));
+    let _ = writeln!(out, "live: {}", meta.live);
     if let Some(until) = meta
         .live_until
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty() && parse_rfc3339_utc(s).is_some())
     {
-        out.push_str(&format!("live_until: {}\n", quote_yaml(until)));
+        let _ = writeln!(out, "live_until: {}", quote_yaml(until));
     }
     if let Some(ws) = meta
         .workspace
@@ -170,13 +229,13 @@ pub fn serialize_markdown(meta: &NoteMeta, body: &str) -> String {
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        out.push_str(&format!("workspace: {}\n", quote_yaml(ws)));
+        let _ = writeln!(out, "workspace: {}", quote_yaml(ws));
     }
-    out.push_str(&format!("pinned: {}\n", meta.pinned));
-    out.push_str(&format!("created: {}\n", quote_yaml(&meta.created)));
-    out.push_str(&format!("updated: {}\n", quote_yaml(&meta.updated)));
+    let _ = writeln!(out, "pinned: {}", meta.pinned);
+    let _ = writeln!(out, "created: {}", quote_yaml(&meta.created));
+    let _ = writeln!(out, "updated: {}", quote_yaml(&meta.updated));
     out.push_str("---\n\n");
-    let clean_body = body.replace("\r\n", "\n").replace('\r', "\n");
+    let clean_body = normalize_line_endings(body);
     out.push_str(clean_body.trim_start_matches('\n'));
     if !out.ends_with('\n') {
         out.push('\n');
@@ -267,10 +326,7 @@ pub fn compact_title(input: &str, max_chars: usize) -> String {
     phrase = trim_trailing_title_punct(&phrase).to_string();
 
     // Strip a dangling connector word (e.g. "... optimize and" -> "... optimize") if plenty remains
-    loop {
-        let Some((head, tail)) = phrase.rsplit_once(' ') else {
-            break;
-        };
+    while let Some((head, tail)) = phrase.rsplit_once(' ') {
         let lower_tail = tail.to_ascii_lowercase();
         if TRAILING_STOPWORDS.contains(&lower_tail.as_str())
             && head.chars().count() >= MIN_WORD_BOUNDARY_CHARS
@@ -656,5 +712,45 @@ mod tests {
         assert!(!meta_ok.live);
         assert_eq!(meta_ok.live_until.as_deref(), Some("2099-01-01T00:00:00Z"));
         assert!(meta_ok.is_live_now());
+    }
+
+    #[test]
+    fn normalize_line_endings_borrows_lf_and_matches_crlf_cr_parity() {
+        let lf = "# Title\n\nPure LF UTF-8: café 日本語\nLine 2\n";
+        assert!(matches!(normalize_line_endings(lf), Cow::Borrowed(_)));
+        assert_eq!(normalize_line_endings(lf).as_ref(), lf);
+
+        for sample in [
+            "a\r\nb\r\n",
+            "a\rb\rc",
+            "a\r\rb\r\n\r\n",
+            "héllo\r\n世界\r🚀\r\nend",
+            "\r",
+            "\r\n",
+            "",
+        ] {
+            let expected = sample.replace("\r\n", "\n").replace('\r', "\n");
+            let actual = normalize_line_endings(sample);
+            assert_eq!(actual.as_ref(), expected, "mismatch on {sample:?}");
+        }
+
+        // LF vs CRLF parse + serialize exact parity
+        let doc_lf = "---\nid: \"n1\"\nlive: true\nworkspace: \"Research\"\npinned: false\ncreated: \"2026-12-15T00:00:00Z\"\nupdated: \"2026-12-15T00:00:00Z\"\n---\n\n# Heading\n\nBody café\n";
+        let doc_crlf = doc_lf.replace('\n', "\r\n");
+        let (m_lf, b_lf) = parse_markdown(doc_lf, "n1", "2026-12-15T00:00:00Z");
+        let (m_crlf, b_crlf) = parse_markdown(&doc_crlf, "n1", "2026-12-15T00:00:00Z");
+        assert_eq!(m_lf, m_crlf);
+        assert_eq!(b_lf, b_crlf);
+        assert_eq!(
+            serialize_markdown(&m_lf, &b_lf),
+            serialize_markdown(&m_crlf, &b_crlf.replace('\n', "\r\n"))
+        );
+
+        // split_closed_frontmatter_prefix requires a trailing newline after closing `---`
+        assert!(split_closed_frontmatter_prefix("---\nlive: true\n---").is_none());
+        assert_eq!(
+            split_closed_frontmatter_prefix("---\nlive: true\n---\nbody"),
+            Some("live: true\n")
+        );
     }
 }
