@@ -107,3 +107,117 @@ test('deleting non-active note preserves active note pending edits', async () =>
   assert.deepEqual(deleted, ['other-b']);
   assert.deepEqual(writes, [{ id: 'active-a', body: 'keep me' }]);
 });
+
+test('concurrent flush() waits for chained second write started after onAfterWrite', async () => {
+  const events = [];
+  let releaseAfterWrite;
+  const afterWriteGate = new Promise((resolve) => {
+    releaseAfterWrite = resolve;
+  });
+  let afterWriteEntered;
+  const afterWriteReady = new Promise((resolve) => {
+    afterWriteEntered = resolve;
+  });
+  let releaseV2;
+  const v2Gate = new Promise((resolve) => {
+    releaseV2 = resolve;
+  });
+  let v2Started;
+  const v2Ready = new Promise((resolve) => {
+    v2Started = resolve;
+  });
+  let afterWriteCount = 0;
+
+  const queue = new NoteSaveQueue({
+    debounceMs: 50,
+    writeNote: async (id, body) => {
+      events.push(`write:start:${body}`);
+      if (body === 'v2') {
+        v2Started();
+        await v2Gate;
+      }
+      events.push(`write:end:${body}`);
+    },
+    onAfterWrite: async () => {
+      afterWriteCount += 1;
+      if (afterWriteCount === 1) {
+        afterWriteEntered();
+        await afterWriteGate;
+      }
+    },
+  });
+
+  queue.schedule('n1', 'v1');
+  const firstDrain = queue.drain();
+  await afterWriteReady;
+
+  // Queue v2 while run1 is in onAfterWrite, then call drain() + flush() concurrently.
+  queue.schedule('n1', 'v2');
+  const secondDrain = queue.drain();
+  let flushResolved = false;
+  const flushPromise = queue.flush().then(() => {
+    flushResolved = true;
+  });
+
+  releaseAfterWrite();
+  await v2Ready;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(
+    flushResolved,
+    false,
+    'flush() must not resolve while chained v2 write is still in flight',
+  );
+
+  releaseV2();
+  await Promise.all([firstDrain, secondDrain, flushPromise]);
+  assert.equal(flushResolved, true);
+  assert.equal(queue.isBusy(), false);
+  assert.deepEqual(events, [
+    'write:start:v1',
+    'write:end:v1',
+    'write:start:v2',
+    'write:end:v2',
+  ]);
+});
+
+test('newer pending edit queued during a failed write is not orphaned', async () => {
+  const writes = [];
+  const savingEvents = [];
+  let releaseV1;
+  const v1Gate = new Promise((resolve) => {
+    releaseV1 = resolve;
+  });
+  let v1Started;
+  const v1Ready = new Promise((resolve) => {
+    v1Started = resolve;
+  });
+
+  const queue = new NoteSaveQueue({
+    debounceMs: 15,
+    writeNote: async (id, body) => {
+      if (body === 'v1-fail') {
+        v1Started();
+        await v1Gate;
+        throw new Error('transient disk error');
+      }
+      writes.push({ id, body });
+    },
+    onSavingChange: (s) => savingEvents.push(s),
+  });
+
+  queue.schedule('n1', 'v1-fail');
+  const failedDrain = queue.drain();
+  await v1Ready;
+
+  // User types v2 while v1 is in flight and about to fail.
+  queue.schedule('n1', 'v2-ok');
+  // Cancel timer as a concurrent drain/flush would, leaving pending without a timer.
+  releaseV1();
+  await assert.rejects(failedDrain, /transient disk error/);
+
+  // Debounced retry must drain v2-ok and clear saving -> false.
+  await new Promise((r) => setTimeout(r, 60));
+  assert.deepEqual(writes, [{ id: 'n1', body: 'v2-ok' }]);
+  assert.equal(queue.isBusy(), false);
+  assert.equal(savingEvents.at(-1), false);
+});

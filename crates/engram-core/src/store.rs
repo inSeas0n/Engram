@@ -364,6 +364,17 @@ impl VaultStore {
     }
 
     fn sync_from_disk_on_conn(&self, conn: &mut Connection) -> VaultResult<SyncStats> {
+        self.sync_from_disk_on_conn_with_hook(conn, || {})
+    }
+
+    fn sync_from_disk_on_conn_with_hook<F>(
+        &self,
+        conn: &mut Connection,
+        on_before_commit_tx: F,
+    ) -> VaultResult<SyncStats>
+    where
+        F: FnOnce(),
+    {
         let mut stats = SyncStats::default();
 
         // 1. Read existing indexed file stats (pure read, no write transaction).
@@ -486,28 +497,83 @@ impl VaultStore {
             return Ok(stats);
         }
 
-        // 5. Commit all index mutations in one transaction.
-        let tx = conn.transaction()?;
+        on_before_commit_tx();
+
+        // 5. Commit all index mutations in one IMMEDIATE transaction, re-verifying against
+        //    concurrent writers so stale pre-tx reads never resurrect deleted notes, clobber
+        //    concurrent `update_note(live=false)`, or wipe proposals of concurrently created notes.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         stats.write_tx_count = 1;
 
         for item in &to_upsert {
-            upsert_note_in_tx(
-                &tx,
-                &item.meta,
-                &item.title,
-                &item.preview,
-                &item.body,
-                &item.file_path,
-                Some(item.mtime_ns),
-                Some(item.size),
-                Some(&item.content_sha256),
-            )?;
-            stats.upserted += 1;
+            let item_path = Path::new(&item.file_path);
+            let disk_now = fs::metadata(item_path)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| file_stat(&m));
+            let orig_db = db_rows.get(&item.meta.id).cloned();
+            let cur_db: Option<(Option<i64>, Option<i64>, Option<String>)> = tx
+                .query_row(
+                    "SELECT file_mtime_ns, file_size, content_sha256 FROM notes WHERE id = ?1",
+                    params![&item.meta.id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+
+            let raced = cur_db != orig_db || disk_now != Some((item.mtime_ns, item.size));
+            if raced {
+                match self.refresh_note_in_tx(&tx, &item.meta.id, item_path)? {
+                    TxNoteState::Fresh(_) => stats.upserted += 1,
+                    TxNoteState::MissingCleaned | TxNoteState::InvalidIdCleaned(_) => {
+                        stats.deleted += 1;
+                    }
+                    TxNoteState::NotLiveNoWrite
+                    | TxNoteState::InvalidIdNoWrite(_)
+                    | TxNoteState::MissingNoWrite => {}
+                }
+            } else {
+                upsert_note_in_tx(
+                    &tx,
+                    &item.meta,
+                    &item.title,
+                    &item.preview,
+                    &item.body,
+                    &item.file_path,
+                    Some(item.mtime_ns),
+                    Some(item.size),
+                    Some(&item.content_sha256),
+                )?;
+                stats.upserted += 1;
+            }
         }
 
         for id in &to_delete {
-            delete_note_rows_in_tx(&tx, id)?;
-            stats.deleted += 1;
+            if let Ok(path) = self.note_path(id) {
+                match fs::metadata(&path) {
+                    Ok(file_meta) if file_meta.is_file() => {
+                        // File exists inside the IMMEDIATE tx (e.g. concurrently recreated or invalid-id);
+                        // reconcile via `refresh_note_in_tx` instead of blindly wiping proposals.
+                        match self.refresh_note_in_tx(&tx, id, &path)? {
+                            TxNoteState::Fresh(_) => stats.upserted += 1,
+                            TxNoteState::MissingCleaned | TxNoteState::InvalidIdCleaned(_) => {
+                                stats.deleted += 1;
+                            }
+                            TxNoteState::NotLiveNoWrite
+                            | TxNoteState::InvalidIdNoWrite(_)
+                            | TxNoteState::MissingNoWrite => {}
+                        }
+                    }
+                    _ => {
+                        if has_stale_note_rows(&tx, id)? {
+                            delete_note_rows_in_tx(&tx, id)?;
+                            stats.deleted += 1;
+                        }
+                    }
+                }
+            } else if has_stale_note_rows(&tx, id)? {
+                delete_note_rows_in_tx(&tx, id)?;
+                stats.deleted += 1;
+            }
         }
 
         tx.commit()?;
@@ -575,55 +641,49 @@ impl VaultStore {
                     }
                 }
 
-                // File is new or changed on disk: read, validate, and upsert on same connection.
-                let raw = fs::read_to_string(&path)?;
-                let content_sha256 = sha256_hex(raw.as_bytes());
-                let fallback_ts = file_modified_iso(&path);
-                let (meta, body) = parse_markdown(&raw, id, &fallback_ts);
-                if meta.id != id || self.note_path(&meta.id).is_err() {
-                    // Check liveness BEFORE any SQLite mutation and NEVER leak `meta.id` in errors.
-                    if !meta.is_live_at(Utc::now()) {
-                        return Err(VaultError::NoteNotLive(id.to_string()));
-                    }
-                    if has_stale_note_rows(&conn, id)? {
-                        let tx = conn.transaction()?;
-                        delete_note_rows_in_tx(&tx, id)?;
+                // File is new or changed on disk: refresh strictly inside one IMMEDIATE tx so
+                // concurrent `update_note` / `delete_note` can never be clobbered by a stale read.
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                match self.refresh_note_in_tx(&tx, id, &path)? {
+                    TxNoteState::Fresh(note) => {
                         tx.commit()?;
+                        Ok(note)
                     }
-                    return Err(VaultError::InvalidId(id.to_string()));
+                    TxNoteState::NotLiveNoWrite => Err(VaultError::NoteNotLive(id.to_string())),
+                    TxNoteState::InvalidIdCleaned(bad) => {
+                        tx.commit()?;
+                        Err(VaultError::InvalidId(bad))
+                    }
+                    TxNoteState::InvalidIdNoWrite(bad) => Err(VaultError::InvalidId(bad)),
+                    TxNoteState::MissingCleaned => {
+                        tx.commit()?;
+                        Err(VaultError::NoteNotFound(id.to_string()))
+                    }
+                    TxNoteState::MissingNoWrite => Err(VaultError::NoteNotFound(id.to_string())),
                 }
-
-                let title = derive_title(&body);
-                let preview = derive_preview(&body);
-                let file_path = path.to_string_lossy().to_string();
-
-                let tx = conn.transaction()?;
-                upsert_note_in_tx(
-                    &tx,
-                    &meta,
-                    &title,
-                    &preview,
-                    &body,
-                    &file_path,
-                    Some(mtime_ns),
-                    Some(size),
-                    Some(&content_sha256),
-                )?;
-                tx.commit()?;
-
-                query_note_with_stat(&conn, id)?
-                    .map(|(n, _, _, _)| n)
-                    .ok_or_else(|| VaultError::NoteNotFound(id.to_string()))
             }
             Ok(_) | Err(_) => {
-                // File missing on disk: clean up any stale index or proposal rows and report NoteNotFound.
+                // Re-verify missing-file status inside an IMMEDIATE tx before deleting proposals
+                // so a concurrent `create_note` can never have its rows/proposals wiped.
                 let mut conn = self.connect()?;
-                if has_stale_note_rows(&conn, id)? {
-                    let tx = conn.transaction()?;
-                    delete_note_rows_in_tx(&tx, id)?;
-                    tx.commit()?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                match self.refresh_note_in_tx(&tx, id, &path)? {
+                    TxNoteState::Fresh(note) => {
+                        tx.commit()?;
+                        Ok(note)
+                    }
+                    TxNoteState::NotLiveNoWrite => Err(VaultError::NoteNotLive(id.to_string())),
+                    TxNoteState::InvalidIdCleaned(bad) => {
+                        tx.commit()?;
+                        Err(VaultError::InvalidId(bad))
+                    }
+                    TxNoteState::InvalidIdNoWrite(bad) => Err(VaultError::InvalidId(bad)),
+                    TxNoteState::MissingCleaned => {
+                        tx.commit()?;
+                        Err(VaultError::NoteNotFound(id.to_string()))
+                    }
+                    TxNoteState::MissingNoWrite => Err(VaultError::NoteNotFound(id.to_string())),
                 }
-                Err(VaultError::NoteNotFound(id.to_string()))
             }
         }
     }
@@ -964,12 +1024,30 @@ impl VaultStore {
                 }
             }
             Ok(_) | Err(_) => {
-                if has_stale_note_rows(&conn, id)? {
-                    let tx = conn.transaction()?;
-                    delete_note_rows_in_tx(&tx, id)?;
-                    tx.commit()?;
+                let now = Utc::now();
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                match self.refresh_note_in_tx(&tx, id, &path)? {
+                    TxNoteState::Fresh(note) => {
+                        if !note.is_live_at(now) {
+                            tx.commit()?;
+                            return Err(VaultError::NoteNotLive(id.to_string()));
+                        }
+                        let proposals = list_proposals_on_conn(&tx, &note.id, status_filter)?;
+                        tx.commit()?;
+                        Ok((note, proposals))
+                    }
+                    TxNoteState::NotLiveNoWrite => Err(VaultError::NoteNotLive(id.to_string())),
+                    TxNoteState::InvalidIdCleaned(bad) => {
+                        tx.commit()?;
+                        Err(VaultError::InvalidId(bad))
+                    }
+                    TxNoteState::InvalidIdNoWrite(bad) => Err(VaultError::InvalidId(bad)),
+                    TxNoteState::MissingCleaned => {
+                        tx.commit()?;
+                        Err(VaultError::NoteNotFound(id.to_string()))
+                    }
+                    TxNoteState::MissingNoWrite => Err(VaultError::NoteNotFound(id.to_string())),
                 }
-                Err(VaultError::NoteNotFound(id.to_string()))
             }
         }
     }
@@ -2021,9 +2099,23 @@ fn has_stale_note_rows(conn: &Connection, id: &str) -> rusqlite::Result<bool> {
 }
 
 fn delete_note_rows_in_tx(tx: &rusqlite::Transaction<'_>, id: &str) -> rusqlite::Result<()> {
+    let note_rowid: Option<i64> = tx
+        .query_row("SELECT rowid FROM notes WHERE id = ?1", params![id], |r| {
+            r.get(0)
+        })
+        .optional()?;
     tx.execute("DELETE FROM proposals WHERE note_id = ?1", params![id])?;
     tx.execute("DELETE FROM notes WHERE id = ?1", params![id])?;
-    tx.execute("DELETE FROM notes_fts WHERE id = ?1", params![id])?;
+    let mut removed = 0usize;
+    if let Some(rid) = note_rowid {
+        removed = tx.execute(
+            "DELETE FROM notes_fts WHERE rowid = ?1 AND id = ?2",
+            params![rid, id],
+        )?;
+    }
+    if removed == 0 {
+        tx.execute("DELETE FROM notes_fts WHERE id = ?1", params![id])?;
+    }
     Ok(())
 }
 
@@ -2335,6 +2427,13 @@ fn upsert_note_in_tx(
         .and_then(parse_rfc3339_utc)
         .map(|dt| dt.timestamp_micros());
 
+    let existed_before: bool = tx
+        .query_row("SELECT 1 FROM notes WHERE id = ?1", params![meta.id], |_| {
+            Ok(())
+        })
+        .optional()?
+        .is_some();
+
     tx.execute(
         "
         INSERT INTO notes (
@@ -2378,16 +2477,51 @@ fn upsert_note_in_tx(
         ],
     )?;
 
-    tx.execute("DELETE FROM notes_fts WHERE id = ?1", params![meta.id])?;
-    tx.execute(
-        "INSERT INTO notes_fts (id, title, body, workspace) VALUES (?1, ?2, ?3, ?4)",
-        params![
-            meta.id,
-            title,
-            body,
-            meta.workspace.as_deref().unwrap_or(""),
-        ],
+    // Anchor `notes_fts.rowid == notes.rowid` for O(log N) primary-key B-tree deletes/upserts,
+    // falling back cleanly if a pre-existing legacy DB holds a different `id` at `note_rowid`.
+    let note_rowid: i64 = tx.query_row(
+        "SELECT rowid FROM notes WHERE id = ?1",
+        params![meta.id],
+        |r| r.get(0),
     )?;
+    let fts_owner: Option<String> = tx
+        .query_row(
+            "SELECT id FROM notes_fts WHERE rowid = ?1",
+            params![note_rowid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let workspace_str = meta.workspace.as_deref().unwrap_or("");
+    match fts_owner.as_deref() {
+        Some(owner) if owner == meta.id => {
+            tx.execute(
+                "DELETE FROM notes_fts WHERE rowid = ?1",
+                params![note_rowid],
+            )?;
+            tx.execute(
+                "INSERT INTO notes_fts (rowid, id, title, body, workspace) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![note_rowid, meta.id, title, body, workspace_str],
+            )?;
+        }
+        None => {
+            if existed_before {
+                // Legacy row existed under a different rowid; remove once and re-anchor to `note_rowid`.
+                tx.execute("DELETE FROM notes_fts WHERE id = ?1", params![meta.id])?;
+            }
+            tx.execute(
+                "INSERT INTO notes_fts (rowid, id, title, body, workspace) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![note_rowid, meta.id, title, body, workspace_str],
+            )?;
+        }
+        Some(_) => {
+            // Scrambled legacy DB where another note occupies `note_rowid`: stay constraint-safe.
+            tx.execute("DELETE FROM notes_fts WHERE id = ?1", params![meta.id])?;
+            tx.execute(
+                "INSERT INTO notes_fts (id, title, body, workspace) VALUES (?1, ?2, ?3, ?4)",
+                params![meta.id, title, body, workspace_str],
+            )?;
+        }
+    }
     Ok(())
 }
 
@@ -4200,5 +4334,169 @@ mod tests {
         assert!(reads > 0, "reader should observe atomic updates");
         let final_note = store.get_note(&target.id).unwrap();
         assert!(final_note.body.contains("Revision v25"));
+    }
+
+    #[test]
+    fn sync_from_disk_never_clobbers_concurrent_live_off_or_resurrects_deleted_note() {
+        let dir = TempDir::new().unwrap();
+        let store = VaultStore::open(dir.path()).unwrap();
+
+        let n_toggle = store
+            .create_note(Some("# Toggle Race\n\nInitial live body".into()), None, true)
+            .unwrap();
+        let n_del = store
+            .create_note(Some("# Delete Race\n\nSoon deleted".into()), None, true)
+            .unwrap();
+
+        // Open second handle BEFORE external edits so `VaultStore::open` doesn't pre-sync them.
+        let store_clone = VaultStore::open(dir.path()).unwrap();
+
+        // Simulate external disk edits that force `sync_from_disk` to read both files outside a tx.
+        let p_toggle = dir.path().join(format!("{}.md", n_toggle.id));
+        let p_del = dir.path().join(format!("{}.md", n_del.id));
+        fs::write(
+            &p_toggle,
+            format!(
+                "---\nid: {}\nlive: true\n---\n\n# Toggle Race\n\nExternal pre-race edit (longer)\n",
+                n_toggle.id
+            ),
+        )
+        .unwrap();
+        fs::write(
+            &p_del,
+            format!(
+                "---\nid: {}\nlive: true\n---\n\n# Delete Race\n\nExternal pre-race edit (longer)\n",
+                n_del.id
+            ),
+        )
+        .unwrap();
+
+        let id_toggle = n_toggle.id.clone();
+        let id_del = n_del.id.clone();
+        let hook_ran = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hook_ran_c = hook_ran.clone();
+
+        // Pause `sync_from_disk` right after reading both files as `live: true` and before tx commit;
+        // concurrently turn `n_toggle` private (`live: false`) and delete `n_del`.
+        let mut conn = store.connect().unwrap();
+        store
+            .sync_from_disk_on_conn_with_hook(&mut conn, move || {
+                hook_ran_c.store(true, std::sync::atomic::Ordering::SeqCst);
+                store_clone
+                    .update_note(
+                        &id_toggle,
+                        UpdateNotePatch {
+                            live: Some(false),
+                            ..Default::default()
+                        },
+                    )
+                    .unwrap();
+                store_clone.delete_note(&id_del).unwrap();
+            })
+            .unwrap();
+        assert!(
+            hook_ran.load(std::sync::atomic::Ordering::SeqCst),
+            "concurrency hook must execute during sync_from_disk"
+        );
+
+        // 1. `n_toggle` MUST remain private (live = 0) in SQLite and Wall-5 gated!
+        let db_live: i64 = conn
+            .query_row(
+                "SELECT live FROM notes WHERE id = ?1",
+                params![&n_toggle.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(db_live, 0, "stale sync_from_disk must not flip live 0 -> 1");
+        assert!(matches!(
+            store.get_live_note_with_proposals(&n_toggle.id, None),
+            Err(VaultError::NoteNotLive(_))
+        ));
+
+        // 2. `n_del` MUST remain deleted in both `notes` and `notes_fts` (no zombie resurrection).
+        let del_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM notes WHERE id = ?1",
+                params![&n_del.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let del_fts_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM notes_fts WHERE id = ?1",
+                params![&n_del.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(del_count, 0, "deleted note must not be resurrected in notes");
+        assert_eq!(
+            del_fts_count, 0,
+            "deleted note must not be resurrected in notes_fts"
+        );
+    }
+
+    #[test]
+    fn notes_fts_rowid_aligned_and_handles_scrambled_legacy_rowids() {
+        let dir = TempDir::new().unwrap();
+        let store = VaultStore::open(dir.path()).unwrap();
+
+        let a = store
+            .create_note(Some("# Alpha\n\nFirst token alpha_unique".into()), None, true)
+            .unwrap();
+        let b = store
+            .create_note(Some("# Beta\n\nSecond token beta_unique".into()), None, true)
+            .unwrap();
+
+        let conn = store.connect().unwrap();
+        let rowid_a: i64 = conn
+            .query_row("SELECT rowid FROM notes WHERE id = ?1", params![&a.id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let fts_rowid_a: i64 = conn
+            .query_row(
+                "SELECT rowid FROM notes_fts WHERE id = ?1",
+                params![&a.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rowid_a, fts_rowid_a, "new notes must align notes_fts.rowid == notes.rowid");
+
+        // Scramble legacy `notes_fts` so note B occupies note A's rowid (and vice versa).
+        conn.execute("DELETE FROM notes_fts", []).unwrap();
+        let rowid_b: i64 = conn
+            .query_row("SELECT rowid FROM notes WHERE id = ?1", params![&b.id], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        conn.execute(
+            "INSERT INTO notes_fts (rowid, id, title, body, workspace) VALUES (?1, ?2, 'Beta', 'beta_unique', '')",
+            params![rowid_a, &b.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO notes_fts (rowid, id, title, body, workspace) VALUES (?1, ?2, 'Alpha', 'alpha_unique', '')",
+            params![rowid_b, &a.id],
+        )
+        .unwrap();
+        drop(conn);
+
+        // Updating A and deleting B must succeed with zero UNIQUE constraint errors and exact FTS parity.
+        store
+            .update_note(
+                &a.id,
+                UpdateNotePatch {
+                    body: Some("# Alpha\n\nUpdated token gamma_unique".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        store.delete_note(&b.id).unwrap();
+
+        let gamma_hits = store.search_notes("gamma_unique", None, true, 10).unwrap();
+        assert_eq!(gamma_hits.len(), 1);
+        assert_eq!(gamma_hits[0].id, a.id);
+        let beta_hits = store.search_notes("beta_unique", None, true, 10).unwrap();
+        assert!(beta_hits.is_empty());
     }
 }

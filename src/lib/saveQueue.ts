@@ -63,9 +63,8 @@ export class NoteSaveQueue {
       this.timer = null;
     }
 
-    if (this.inFlight) {
+    while (this.inFlight) {
       await this.inFlight;
-      if (!this.pending) return;
     }
 
     if (!this.pending) {
@@ -91,15 +90,34 @@ export class NoteSaveQueue {
     })();
 
     this.inFlight = run;
+    let runFailed = false;
     try {
       await run;
+    } catch (err) {
+      runFailed = true;
+      throw err;
     } finally {
       if (this.inFlight === run) {
         this.inFlight = null;
       }
-      if (!this.pending && this.timer === null) {
+      if (this.pending && this.timer === null) {
+        if (runFailed) {
+          // Newer edits arrived while the failed write was in flight; schedule one retry
+          // instead of leaving them orphaned with `saving = true` forever.
+          this.timer = setTimeout(() => {
+            this.timer = null;
+            void this.drain().catch(() => {});
+          }, this.debounceMs);
+        }
+      } else if (!this.pending && this.timer === null) {
         this.onSavingChange?.(false);
       }
+    }
+
+    // If a new edit arrived during `onAfterWrite()` after a clean run, drain it before
+    // returning so `flush()` strictly guarantees zero pending or in-flight writes.
+    if (!runFailed && (this.pending || this.inFlight)) {
+      await this.drain();
     }
   }
 

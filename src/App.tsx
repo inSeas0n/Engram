@@ -87,6 +87,8 @@ export default function App() {
   const activeNoteIdRef = useRef<string | null>(null);
   activeNoteIdRef.current = activeNote?.id ?? null;
 
+  const openSeqRef = useRef(0);
+
   const searchQueryRef = useRef(searchQuery);
   searchQueryRef.current = searchQuery;
 
@@ -193,12 +195,16 @@ export default function App() {
 
   const openNote = useCallback(
     async (id: string, bumpFocus = true) => {
+      const seq = ++openSeqRef.current;
       await flushPendingSave();
+      if (seq !== openSeqRef.current) return;
       const note = await api.getNote(id);
+      if (seq !== openSeqRef.current) return;
       setActiveNote(note);
       setDisplayTitle(note.title);
       setEditorRevision((r) => r + 1);
       await refreshProposals(note.id);
+      if (seq !== openSeqRef.current) return;
       if (bumpFocus) setFocusNonce((n) => n + 1);
     },
     [flushPendingSave, refreshProposals],
@@ -380,7 +386,9 @@ export default function App() {
         });
       }
       setNowMs(Date.now());
-      setActiveNote(updated);
+      if (activeNoteIdRef.current === updated.id) {
+        setActiveNote(updated);
+      }
       await refreshNoteList(searchQueryRef.current, liveOnlyFilterRef.current);
     },
     [activeNote, flushPendingSave, refreshNoteList],
@@ -391,7 +399,9 @@ export default function App() {
       if (!activeNote) return;
       await flushPendingSave();
       const updated = await api.updateNote(activeNote.id, { workspace });
-      setActiveNote(updated);
+      if (activeNoteIdRef.current === updated.id) {
+        setActiveNote(updated);
+      }
       await refreshNoteList(searchQueryRef.current, liveOnlyFilterRef.current);
     },
     [activeNote, flushPendingSave, refreshNoteList],

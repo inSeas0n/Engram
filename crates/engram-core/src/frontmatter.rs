@@ -36,8 +36,12 @@ pub fn parse_markdown(raw: &str, fallback_id: &str, fallback_ts: &str) -> (NoteM
                     malformed = true;
                     continue;
                 }
-                if !seen_keys.insert(key) {
-                    // Duplicate top-level key in YAML frontmatter -> fail closed.
+                let canonical_key = match key {
+                    "liveUntil" => "live_until",
+                    other => other,
+                };
+                if !seen_keys.insert(canonical_key) {
+                    // Duplicate top-level key (or live_until/liveUntil alias pair) -> fail closed.
                     malformed = true;
                     continue;
                 }
@@ -46,10 +50,13 @@ pub fn parse_markdown(raw: &str, fallback_id: &str, fallback_ts: &str) -> (NoteM
                     malformed = true;
                     continue;
                 };
-                match key {
+                match canonical_key {
                     "id" if !val.is_empty() => id = val,
-                    "live" => live = parse_bool(&val, false),
-                    "live_until" | "liveUntil" => {
+                    "live" => match parse_bool_checked(&val) {
+                        Some(b) => live = b,
+                        None => malformed = true,
+                    },
+                    "live_until" => {
                         if !val.is_empty() && val != "null" && val != "~" {
                             if parse_rfc3339_utc(&val).is_some() {
                                 live_until = Some(val);
@@ -322,15 +329,19 @@ fn truncate_chars(input: &str, max_chars: usize) -> String {
     }
 }
 
-fn parse_bool(val: &str, default: bool) -> bool {
+fn parse_bool_checked(val: &str) -> Option<bool> {
     match val.to_ascii_lowercase().as_str() {
-        "true" | "yes" | "1" => true,
-        "false" | "no" | "0" => false,
-        _ => default,
+        "true" | "yes" | "1" => Some(true),
+        "false" | "no" | "0" => Some(false),
+        _ => None,
     }
 }
 
-/// Single-pass YAML scalar unquoting. Returns `None` on malformed unclosed quotes.
+fn parse_bool(val: &str, default: bool) -> bool {
+    parse_bool_checked(val).unwrap_or(default)
+}
+
+/// Single-pass YAML scalar unquoting. Returns `None` on malformed unclosed or unescaped internal quotes.
 fn unquote_yaml_checked(raw: &str) -> Option<String> {
     if let Some(rest) = raw.strip_prefix('"') {
         let inner = rest.strip_suffix('"')?;
@@ -352,6 +363,9 @@ fn unquote_yaml_checked(raw: &str) -> Option<String> {
                     // Trailing unescaped backslash inside `"..."` means closing quote was escaped -> malformed
                     None => return None,
                 }
+            } else if c == '"' {
+                // Unescaped double quote inside double-quoted scalar (e.g. `"a" "b"`) -> malformed
+                return None;
             } else {
                 out.push(c);
             }
@@ -361,7 +375,22 @@ fn unquote_yaml_checked(raw: &str) -> Option<String> {
 
     if let Some(rest) = raw.strip_prefix('\'') {
         let inner = rest.strip_suffix('\'')?;
-        return Some(inner.replace("''", "'"));
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\'' {
+                if chars.peek() == Some(&'\'') {
+                    chars.next();
+                    out.push('\'');
+                } else {
+                    // Lone unescaped single quote inside single-quoted scalar -> malformed
+                    return None;
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return Some(out);
     }
 
     Some(raw.to_string())
@@ -588,5 +617,44 @@ mod tests {
             derive_title("TODO: move Fan 1 off controller hub onto motherboard header"),
             "TODO: move Fan 1 off controller hub…"
         );
+    }
+
+    #[test]
+    fn wall5_duplicate_live_until_alias_and_malformed_live_bool_fail_closed() {
+        // 1. Duplicate live_until + liveUntil alias pair must trigger malformed fail-closed.
+        let dup_alias = "---\nid: dup_alias\nlive: false\nlive_until: null\nliveUntil: \"2099-01-01T00:00:00Z\"\n---\n# Secret\n";
+        let (meta, _) = parse_markdown(dup_alias, "dup_alias", "2026-12-14T00:00:00Z");
+        assert!(!meta.live);
+        assert_eq!(meta.live_until, None);
+        assert!(!meta.is_live_now());
+
+        // Reverse order (liveUntil before live_until) must also fail closed.
+        let dup_alias_rev = "---\nid: dup_alias_rev\nlive: true\nliveUntil: \"2099-01-01T00:00:00Z\"\nlive_until: null\n---\n# Secret\n";
+        let (meta_rev, _) = parse_markdown(dup_alias_rev, "dup_alias_rev", "2026-12-14T00:00:00Z");
+        assert!(!meta_rev.live);
+        assert_eq!(meta_rev.live_until, None);
+
+        // 2. Malformed boolean on `live:` must poison `live_until` (fail closed).
+        let bad_bool = "---\nid: bad_bool\nlive: maybe\nlive_until: \"2099-01-01T00:00:00Z\"\n---\n# Secret\n";
+        let (meta_bool, _) = parse_markdown(bad_bool, "bad_bool", "2026-12-14T00:00:00Z");
+        assert!(!meta_bool.live);
+        assert_eq!(meta_bool.live_until, None);
+        assert!(!meta_bool.is_live_now());
+
+        // 3. Unescaped internal quotes in double/single quoted scalars must fail closed.
+        assert_eq!(unquote_yaml_checked("\"a\" \"b\""), None);
+        assert_eq!(unquote_yaml_checked("'a' 'b'"), None);
+        assert_eq!(unquote_yaml_checked("'it''s ok'"), Some("it's ok".into()));
+        let bad_quotes = "---\nid: bad_q\nlive: true\nworkspace: \"a\" \"b\"\n---\n# Secret\n";
+        let (meta_q, _) = parse_markdown(bad_quotes, "bad_q", "2026-12-14T00:00:00Z");
+        assert!(!meta_q.live);
+        assert_eq!(meta_q.live_until, None);
+
+        // 4. Hard negative: valid single `liveUntil` alias with valid `live: false` stays Live.
+        let valid_camel = "---\nid: ok_camel\nlive: false\nliveUntil: \"2099-01-01T00:00:00Z\"\n---\n# Ephemeral\n";
+        let (meta_ok, _) = parse_markdown(valid_camel, "ok_camel", "2026-12-14T00:00:00Z");
+        assert!(!meta_ok.live);
+        assert_eq!(meta_ok.live_until.as_deref(), Some("2099-01-01T00:00:00Z"));
+        assert!(meta_ok.is_live_now());
     }
 }
