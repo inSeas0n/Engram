@@ -1,0 +1,41 @@
+# Engram (`v1.0.1`) Features, Shortcuts, Environment & Installation
+
+Companion usage reference to [`../README.md`](../README.md). Engineering and Wall-5 privacy invariants live in [`../AGENTS.md`](../AGENTS.md).
+
+## Key Features
+
+- **Slim Floating Rail (`368 × 640 px`):** Frameless window with adaptive OS Light/Dark themes (`#FFFFFF` 5-tier surfaces / `#131314` dark), subtle 4-color live hairline crown, variable `Roboto Flex` + `Newsreader` + `Roboto Mono` reading comfort popover (`Aa`), Always-on-Top pin, Zen chrome fade, system tray presence, and global hotkey (`Alt+Shift+N`).
+- **Seamless Live Markdown:** Headings, bold/italic, inline code, fenced code blocks, blockquotes, and clickable `- [ ]` checklists render cleanly as you type while saving pure `.md` + light YAML frontmatter to `~/.antigravity/notes/`.
+- **Zero In-Window LLM:** Deterministic first-line titles, instant local SQLite FTS5 search (`Ctrl+K`), and 100% of AI reasoning delegated over MCP.
+- **Privacy-First `● Live` Bridge (Wall-5 Fail-Closed Matrix):** Only notes explicitly toggled **Live** (with optional ephemeral `live_until` expiry) are exposed over MCP (`engram_list_live`, `engram_search`, `engram_read`, `engram://ribbon`, `engram://active`). Private notes remain strictly invisible across all MCP tools and resources.
+- **Non-Destructive Margin Whispers:** AI assistants contribute findings, links, or tasks via `engram_propose_block` (or CLI `propose`), appearing live in the margin to **Accept** or **Dismiss** — never overwriting your prose.
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Alt+Shift+N` | Global toggle (summon / hide slim rail from anywhere) |
+| `Ctrl+K` | Slim FTS5 note switcher (grouped by workspace + recency) |
+| `Ctrl+N` | Create instant scratch note |
+| `Ctrl+Shift+L` | Toggle `● Live` visibility to MCP clients |
+| `Ctrl+Shift+P` | Toggle Always-on-Top pin |
+| `Ctrl+\` | Toggle Zen chrome fade |
+
+## Environment Variables
+
+| Variable | Legacy Fallback | Purpose | Default |
+| :--- | :--- | :--- | :--- |
+| `ENGRAM_VAULT_DIR` | `ANTIGRAVITY_NOTES_DIR` | Override Markdown + SQLite FTS5 vault path | `~/.antigravity/notes` |
+
+## Desktop App & MCP Plugin Installation (Windows)
+
+```powershell
+# Run standalone release desktop window directly (pass --hidden to start silently in system tray)
+.\target\release\engram.exe
+.\target\release\engram.exe --hidden
+
+# Install standalone desktop app (%LOCALAPPDATA%\Programs\Engram) & native Rust MCP plugin
+pwsh -NoLogo -NoProfile -NonInteractive -File .\scripts\install-app.ps1
+cargo build --release -p engram-mcp
+pwsh -NoLogo -NoProfile -NonInteractive -File .\scripts\install-plugin.ps1
+```
