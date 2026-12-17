@@ -1,0 +1,26 @@
+# Engram (v1.0.1) — Machine Discovery Card (llms.txt)
+# Author: Jordan D. Endres (ORCID: https://orcid.org/0009-0007-1081-324X) | Hub: https://github.com/inSeas0n
+# Repo: https://github.com/inSeas0n/Engram | Showcase: https://jordanendres.com/systems#tools
+# Version DOI: https://doi.org/10.5281/zenodo.25025933 | Concept DOI: https://doi.org/10.5281/zenodo.25025932
+# Pillar: Pillar III (Formal Synthesis & Local-First Tooling) | Licenses: MIT
+# Epistemic Tiers: SYSTEM_SOFTWARE
+# Affiliation Disclaimer: Independent research by Jordan D. Endres; not affiliated with or endorsed by Google LLC or Google DeepMind.
+
+## Summary
+- Pitch: Local-first Tauri v2 Live Markdown scratchpad & privacy-gated Rust MCP companion
+- Verified Headline: Tauri v2 · SQLite FTS5 · Wall-5 Rust MCP
+- External Status: Tauri v2 + TipTap Live MD + SQLite FTS5 + native Rust MCP
+
+## Commands
+- Primary Verify: `cargo test --workspace --offline && npx tsc --noEmit`
+
+## Key Paths
+- `crates/engram-core/`
+- `crates/engram-mcp/`
+- `src/`
+- `AGENTS.md`
+
+## Constellation Links
+- Fleet Router: https://raw.githubusercontent.com/inSeas0n/inSeas0n/main/llms.txt
+- Fleet Graph JSON: https://raw.githubusercontent.com/inSeas0n/inSeas0n/main/catalog.json
+- Related Repos: https://github.com/inSeas0n/MathAbstract, https://github.com/inSeas0n/dred-egglog

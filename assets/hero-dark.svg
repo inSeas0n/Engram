@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 240" width="1200" height="240" role="img" aria-labelledby="eng-hero-dark-t eng-hero-dark-d">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 418" width="900" height="418" role="img" aria-labelledby="eng-hero-dark-t eng-hero-dark-d">
   <title id="eng-hero-dark-t">Engram</title>
   <desc id="eng-hero-dark-d">Local-First Working-Memory Markdown Rail &amp; Privacy-Gated Quiet Margin Whispers Companion</desc>
   <defs>
@@ -12,7 +12,7 @@
       <stop offset="100%" stop-color="#79C7FF"/>
     </linearGradient>
     <clipPath id="eng-hero-dark-card-clip">
-      <rect x="8" y="8" width="1184" height="224" rx="18"/>
+      <rect x="8" y="8" width="884" height="402" rx="20"/>
     </clipPath>
     <radialGradient id="eng-hero-dark-glow" cx="50%" cy="0%" r="72%">
       <stop offset="0%" stop-color="#4C96FF" stop-opacity="0.16"/>
@@ -70,15 +70,15 @@
       <stop offset="100%" stop-color="#338FFF" stop-opacity="0"/>
     </radialGradient>
   </defs>
-  <rect x="8" y="8" width="1184" height="224" rx="18" fill="#141619" stroke="#2C313C" stroke-width="1.2"/>
+  <rect x="8" y="8" width="884" height="402" rx="20" fill="#141619" stroke="#2C313C" stroke-width="1.2"/>
   <g clip-path="url(#eng-hero-dark-card-clip)">
-    <rect x="8" y="8" width="1184" height="224" fill="url(#eng-hero-dark-glow)"/>
-    <rect x="8" y="8" width="1184" height="4" fill="url(#eng-hero-dark-crown)"/>
+    <rect x="8" y="8" width="884" height="402" fill="url(#eng-hero-dark-glow)"/>
+    <rect x="8" y="8" width="884" height="4" fill="url(#eng-hero-dark-crown)"/>
   </g>
   <g>
-    <rect x="36.0" y="54.0" width="136.0" height="136.0" rx="32.6" fill="url(#eng-hero-dark-emb-sq)" stroke="#2E4E80" stroke-width="2.2"/>
-    <g transform="translate(49.6,67.6) scale(0.56667)">
-<g clip-path="url(#eng-hero-dark-emb-engram-clip)">
+    <rect x="38.0" y="46.0" width="132.0" height="132.0" rx="31.7" fill="url(#eng-hero-dark-emb-sq)" stroke="#2E4E80" stroke-width="2.2"/>
+    <g transform="translate(51.2,59.2) scale(0.55000)">
+  <g clip-path="url(#eng-hero-dark-emb-engram-clip)">
     <rect x="0" y="0" width="192" height="192" fill="url(#eng-hero-dark-emb-engram-blue)"/>
     <rect x="0" y="0" width="192" height="192" fill="url(#eng-hero-dark-emb-engram-green)"/>
     <rect x="0" y="0" width="192" height="192" fill="url(#eng-hero-dark-emb-engram-red)"/>
@@ -88,46 +88,39 @@
   </g>
     </g>
   </g>
-  <g transform="translate(214.0,42.0)">
-    <path d="M 0 -6.5 A 6.5 6.5 0 0 1 6.5 0" fill="none" stroke="#4285F4" stroke-width="2.7"/>
-    <path d="M 6.5 0 A 6.5 6.5 0 0 1 0 6.5" fill="none" stroke="#EA4335" stroke-width="2.7"/>
-    <path d="M 0 6.5 A 6.5 6.5 0 0 1 -6.5 0" fill="none" stroke="#FBBC04" stroke-width="2.7"/>
-    <path d="M -6.5 0 A 6.5 6.5 0 0 1 0 -6.5" fill="none" stroke="#34A853" stroke-width="2.7"/>
-    <circle cx="0" cy="0" r="3.0" fill="#141619"/>
+  <g transform="translate(208.0,50.0)">
+    <path d="M 0 -8.0 A 8.0 8.0 0 0 1 8.0 0" fill="none" stroke="#4285F4" stroke-width="3.4"/>
+    <path d="M 8.0 0 A 8.0 8.0 0 0 1 0 8.0" fill="none" stroke="#EA4335" stroke-width="3.4"/>
+    <path d="M 0 8.0 A 8.0 8.0 0 0 1 -8.0 0" fill="none" stroke="#FBBC04" stroke-width="3.4"/>
+    <path d="M -8.0 0 A 8.0 8.0 0 0 1 0 -8.0" fill="none" stroke="#34A853" stroke-width="3.4"/>
+    <circle cx="0" cy="0" r="3.7" fill="#141619"/>
   </g>
-  <text x="230" y="46.5" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" font-weight="700" letter-spacing="0.95" fill="#8EBCFF">TAURI V2 · RUST + WEBVIEW2 · SQLITE FTS5 · MCP STDIO · v1.0.1</text>
-  <text x="204" y="88" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="30" font-weight="800" letter-spacing="-0.5" fill="#F0F2F5">Engram</text>
-  <text x="204" y="116" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14" fill="#C7CDD6">Local-First Working-Memory Markdown Rail &amp; Privacy-Gated Quiet Margin Whispers Companion</text>
-  <g transform="translate(204.0,152.0)">
-    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="#1A1C20" stroke="#2C313C" stroke-width="1"/>
-    <rect x="0" y="0" width="4" height="56.0" rx="2" fill="#4C96FF" opacity="0.9"/>
-    <circle cx="17" cy="19" r="4" fill="#4C96FF"/>
-    <text x="28" y="23.5" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F0F2F5">368 × 640 Rail</text>
-    <text x="14" y="42" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" fill="#8EBCFF">Alt+Shift+N · Zen fade · Aa</text>
-    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="none" stroke="#2E4E80" stroke-width="0.6" opacity="0.55"/>
+  <text x="226" y="55.5" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.6" font-weight="700" letter-spacing="0.35" fill="#8EBCFF">TAURI V2 · RUST + WEBVIEW2 · SQLITE FTS5 · MCP STDIO · v1.0.1</text>
+  <text x="198" y="106" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="38.0" font-weight="800" letter-spacing="-0.6" fill="#F0F2F5">Engram</text>
+  <text x="198" y="137" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="18.0" font-weight="500" fill="#C7CDD6">Local-First Working-Memory Markdown Rail &amp;</text>
+  <text x="198" y="170" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="18.0" font-weight="500" fill="#C7CDD6">Privacy-Gated Quiet Margin Whispers Companion</text>
+  <g transform="translate(32.0,206.0)">
+    <rect x="0" y="0" width="410" height="84" rx="14" fill="#1A1C20" stroke="#2E4E80" stroke-width="1.2"/>
+    <rect x="14" y="16" width="5" height="52" rx="2.5" fill="#4C96FF"/>
+    <text x="32" y="40" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="24.0" font-weight="800" fill="#F0F2F5">368 × 640 Rail</text>
+    <text x="32" y="66" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="15.2" font-weight="600" fill="#8EBCFF">Alt+Shift+N · Zen fade · Aa</text>
   </g>
-  <g transform="translate(450.0,152.0)">
-    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="#1A1C20" stroke="#2C313C" stroke-width="1"/>
-    <rect x="0" y="0" width="4" height="56.0" rx="2" fill="#8D8BFF" opacity="0.9"/>
-    <circle cx="17" cy="19" r="4" fill="#8D8BFF"/>
-    <text x="28" y="23.5" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F0F2F5">SQLite WAL + FTS5</text>
-    <text x="14" y="42" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" fill="#BCB9FF">Instant Ctrl+K · Pure .md</text>
-    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="none" stroke="#424087" stroke-width="0.6" opacity="0.55"/>
+  <g transform="translate(458.0,206.0)">
+    <rect x="0" y="0" width="410" height="84" rx="14" fill="#1A1C20" stroke="#424087" stroke-width="1.2"/>
+    <rect x="14" y="16" width="5" height="52" rx="2.5" fill="#8D8BFF"/>
+    <text x="32" y="40" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="24.0" font-weight="800" fill="#F0F2F5">SQLite WAL + FTS5</text>
+    <text x="32" y="66" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="15.2" font-weight="600" fill="#BCB9FF">Instant Ctrl+K · Pure .md</text>
   </g>
-  <g transform="translate(696.0,152.0)">
-    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="#1A1C20" stroke="#2C313C" stroke-width="1"/>
-    <rect x="0" y="0" width="4" height="56.0" rx="2" fill="#FF595E" opacity="0.9"/>
-    <circle cx="17" cy="19" r="4" fill="#FF595E"/>
-    <text x="28" y="23.5" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F0F2F5">Wall-5 Fail-Closed</text>
-    <text x="14" y="42" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" fill="#FF94B2">Private hidden · Opt-in ● Live</text>
-    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="none" stroke="#7A2D3E" stroke-width="0.6" opacity="0.55"/>
+  <g transform="translate(32.0,304.0)">
+    <rect x="0" y="0" width="410" height="84" rx="14" fill="#1A1C20" stroke="#7A2D3E" stroke-width="1.2"/>
+    <rect x="14" y="16" width="5" height="52" rx="2.5" fill="#FF595E"/>
+    <text x="32" y="40" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="24.0" font-weight="800" fill="#F0F2F5">Wall-5 Fail-Closed</text>
+    <text x="32" y="66" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="15.2" font-weight="600" fill="#FF94B2">Private hidden · Opt-in ● Live</text>
   </g>
-  <g transform="translate(942.0,152.0)">
-    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="#1A1C20" stroke="#2C313C" stroke-width="1"/>
-    <rect x="0" y="0" width="4" height="56.0" rx="2" fill="#1CD173" opacity="0.9"/>
-    <circle cx="17" cy="19" r="4" fill="#1CD173"/>
-    <text x="28" y="23.5" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="14.5" font-weight="700" fill="#F0F2F5">Non-Destructive</text>
-    <text x="14" y="42" font-family="'Roboto Mono', ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.2" fill="#6FE8B0">Margin Whispers · Accept/Dismiss</text>
-    <rect x="0" y="0" width="232.0" height="56.0" rx="12" fill="none" stroke="#245E46" stroke-width="0.6" opacity="0.55"/>
+  <g transform="translate(458.0,304.0)">
+    <rect x="0" y="0" width="410" height="84" rx="14" fill="#1A1C20" stroke="#245E46" stroke-width="1.2"/>
+    <rect x="14" y="16" width="5" height="52" rx="2.5" fill="#1CD173"/>
+    <text x="32" y="40" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="24.0" font-weight="800" fill="#F0F2F5">Non-Destructive</text>
+    <text x="32" y="66" font-family="'Google Sans', 'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif" font-size="15.2" font-weight="600" fill="#6FE8B0">Margin Whispers · Accept/Dismiss</text>
   </g>
 </svg>

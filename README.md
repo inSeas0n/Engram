@@ -9,18 +9,28 @@
 <p align="center">
   <a href="https://github.com/inSeas0n/Engram/releases/tag/v1.0.1"><img src="https://img.shields.io/github/v/release/inSeas0n/Engram?style=flat-square&color=3085ff&label=Release" alt="Release v1.0.1"></a>
   <a href="https://doi.org/10.5281/zenodo.25025933"><img src="https://img.shields.io/badge/v1.0.1_DOI-10.5281%2Fzenodo.25025933-3085ff?style=flat-square" alt="v1.0.1 DOI"></a>
-  <a href="https://doi.org/10.5281/zenodo.25025932"><img src="https://img.shields.io/badge/Concept_DOI-10.5281%2Fzenodo.25025932-5c6370?style=flat-square" alt="Concept DOI"></a>
-  <a href="https://github.com/inSeas0n/Engram/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/inSeas0n/Engram/ci.yml?branch=main&style=flat-square&label=CI" alt="Engram CI"></a>
+  <a href="https://github.com/inSeas0n/Engram/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/inSeas0n/Engram/ci.yml?branch=main&style=flat-square&label=CI" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-01ad57?style=flat-square" alt="License: MIT"></a>
-  <a href="https://orcid.org/0009-0007-1081-324X"><img src="https://img.shields.io/badge/ORCID-0009--0007--1081--324X-a6ce39?style=flat-square&logo=orcid&logoColor=white" alt="ORCID"></a>
-  <a href="https://jordanendres.com/systems#tools"><img src="https://img.shields.io/badge/Tools_Showcase-jordanendres.com-7472fe?style=flat-square" alt="Tools Showcase"></a>
+  <a href="https://jordanendres.com/systems#tools"><img src="https://img.shields.io/badge/Showcase-jordanendres.com-7472fe?style=flat-square" alt="Tools Showcase"></a>
 </p>
+
+<!-- fleet:constellation:start -->
+> **[@inSeas0n Research Constellation](https://github.com/inSeas0n)** · [Pillar III · Formal & Tools](https://jordanendres.com/systems#math-abstract) · Related: [`MathAbstract`](https://github.com/inSeas0n/MathAbstract) · [`dred-egglog`](https://github.com/inSeas0n/dred-egglog) · [Agent Index](llms.txt) · [All 16 Repos](https://github.com/inSeas0n/inSeas0n/blob/main/docs/CATALOG.md)
+<!-- fleet:constellation:end -->
 
 # Engram (`v1.0.1`)
 
-**Version `v1.0.1` DOI:** [`10.5281/zenodo.25025933`](https://doi.org/10.5281/zenodo.25025933) *(Concept: [`10.5281/zenodo.25025932`](https://doi.org/10.5281/zenodo.25025932))* · **Showcase:** [jordanendres.com/systems#tools](https://jordanendres.com/systems#tools)
+**Engram** is a minimalist, local-first working-memory Markdown scratchpad (`368 × 640 px` floating rail) built with **Tauri v2 (Rust + WebView2)**, **TipTap Live Markdown**, **SQLite WAL + FTS5**, and a native Rust **MCP stdio server**. Notes persist as pure `.md` files with zero in-window LLM; only notes explicitly toggled **● Live** are visible over MCP, where agents contribute non-destructive margin whispers you accept or dismiss.
 
-A minimalist, local-first working-memory scratchpad & quiet margin whispers companion — built with **Tauri v2 (Rust + WebView2)**, **TipTap Live Markdown**, **SQLite WAL + FTS5**, and a native Rust **MCP stdio server**.
+### Key Capabilities (`v1.0.1`)
+
+| Layer | Design & Guarantee | Hotkey / Interface |
+| :--- | :--- | :--- |
+| **Slim Floating Rail** | `368 × 640 px` frameless Light/Dark rail, Always-on-Top pin, Zen chrome fade, system tray | `Alt+Shift+N` · `Ctrl+Shift+P` · `Ctrl+\` |
+| **Pure Live Markdown** | TipTap live rendering backed by atomic `.md` + YAML frontmatter in `~/.antigravity/notes/` | `Ctrl+N` · `ENGRAM_VAULT_DIR` |
+| **Local SQLite WAL + FTS5** | Instant deterministic search with zero-write steady-state MCP reads | `Ctrl+K` note switcher |
+| **Wall-5 Fail-Closed Privacy** | Strict `● Live` / `live_until` gate across every MCP tool & resource; private notes invisible | `Ctrl+Shift+L` · `engram_list_live` / `search` / `read` |
+| **Quiet Margin Whispers** | Non-destructive CAS proposals (`insight`, `task`, `link`, `cleanup`, `title`) you Accept/Dismiss | `engram_propose_block` · `engram_open_pane` |
 
 <p align="center">
   <picture>
@@ -30,60 +40,49 @@ A minimalist, local-first working-memory scratchpad & quiet margin whispers comp
   </picture>
 </p>
 
-## Key Features
-
-- **Slim Floating Rail (`368 × 640 px`)**: Frameless window with adaptive OS Light/Dark themes (`#FFFFFF` 5-tier surfaces / `#131314` dark), subtle 4-color live hairline crown, variable `Roboto Flex` + `Newsreader` + `Roboto Mono` reading comfort popover (`Aa`), Always-on-Top pin, Zen chrome fade, system tray presence, and global hotkey (`Alt+Shift+N`).
-- **Seamless Live Markdown**: Headings, bold/italic, inline code, fenced code blocks, blockquotes, and clickable `- [ ]` checklists render cleanly as you type while saving pure `.md` + light YAML frontmatter to `~/.antigravity/notes/`.
-- **Zero In-Window LLM**: Deterministic first-line titles, instant local SQLite FTS5 search (`Ctrl+K`), and 100% of AI reasoning delegated over MCP.
-- **Privacy-First `● Live` Bridge (Wall-5 Fail-Closed Matrix)**: Only notes explicitly toggled **Live** (with optional ephemeral `live_until` expiry) are exposed over MCP (`engram_list_live`, `engram_search`, `engram_read`, `engram://ribbon`, `engram://active`). Private notes remain strictly invisible across all MCP tools and resources.
-- **Non-Destructive Margin Whispers**: AI assistants contribute findings, links, or tasks via `engram_propose_block` (or CLI `propose`), appearing live in the margin to **Accept** or **Dismiss** — never overwriting your prose.
-
-## Keyboard Shortcuts
-
-| Shortcut | Action |
-| :--- | :--- |
-| `Alt+Shift+N` | Global toggle (summon / hide slim rail from anywhere) |
-| `Ctrl+K` | Slim FTS5 note switcher (grouped by workspace + recency) |
-| `Ctrl+N` | Create instant scratch note |
-| `Ctrl+Shift+L` | Toggle `● Live` visibility to MCP clients |
-| `Ctrl+Shift+P` | Toggle Always-on-Top pin |
-| `Ctrl+\` | Toggle Zen chrome fade |
-
-## Environment Variables
-
-| Variable | Legacy Fallback | Purpose | Default |
-| :--- | :--- | :--- | :--- |
-| `ENGRAM_VAULT_DIR` | `ANTIGRAVITY_NOTES_DIR` | Override Markdown + SQLite FTS5 vault path | `~/.antigravity/notes` |
-
-## Building & Verification
+## 60-Second Quickstart & Verification
 
 ```powershell
-# Run Rust unit & privacy-matrix tests across engram-core, engram-mcp, and src-tauri
-cargo test --workspace
+# 1. Run Rust unit & Wall-5 privacy-matrix tests across engram-core, engram-mcp, and src-tauri
+cargo test --workspace --offline
 
-# Run frontend TypeScript check, Vite production build, and saveQueue tests
-npm ci
-npm run build
-node --test tests/saveQueue.test.mjs
+# 2. Typecheck frontend, run Vite production build, and verify saveQueue serialization
+npm ci && npx tsc --noEmit && npm run build && node --test tests/saveQueue.test.mjs
 
-# Run standalone release desktop window directly (pass --hidden to start silently in system tray)
-.\target\release\engram.exe
-.\target\release\engram.exe --hidden
-
-# Install standalone desktop app (%LOCALAPPDATA%\Programs\Engram) & MCP plugin
+# 3. Install standalone desktop app & native Rust MCP plugin (Windows)
 pwsh -NoLogo -NoProfile -NonInteractive -File .\scripts\install-app.ps1
-cargo build --release -p engram-mcp
-pwsh -NoLogo -NoProfile -NonInteractive -File .\scripts\install-plugin.ps1
+cargo build --release -p engram-mcp && pwsh -NoLogo -NoProfile -NonInteractive -File .\scripts\install-plugin.ps1
 ```
 
-## Author & AI Disclosure
+## Deep-Dive Documentation
 
-**Jordan D. Endres** — Independent Researcher ([https://jordanendres.com](https://jordanendres.com), [jdendres93@gmail.com](mailto:jdendres93@gmail.com)).
+- **Features, Shortcuts & Setup:** [`docs/USAGE.md`](docs/USAGE.md) — Full feature breakdown, 6-shortcut reference table, `ENGRAM_VAULT_DIR` override, and desktop/plugin installation commands.
+- **Engineering & Wall-5 Privacy Invariants:** [`AGENTS.md`](AGENTS.md) — Authoritative privacy-by-construction, SQLite WAL, atomic-write, MCP cap, and build-swap rules.
+- **Agent & Archival Metadata:** [`llms.txt`](llms.txt) · [`CITATION.cff`](CITATION.cff) · [Tools Showcase](https://jordanendres.com/systems#tools) · Concept DOI [`10.5281/zenodo.25025932`](https://doi.org/10.5281/zenodo.25025932).
 
-*AI Assistance Disclosure:* This work made use of **Gemini 4 Neon xHigh** AI assistance for Rust/Tauri/TypeScript implementation drafting and test engineering. All architecture decisions, privacy invariants, builds, and test suites were independently verified by the author.
+<details>
+<summary>BibTeX Citation (Engram v1.0.1)</summary>
 
-*Affiliation Disclaimer:* This work is independent research and software by Jordan D. Endres and is not affiliated with, endorsed by, sponsored by, or officially connected to Google LLC, Google DeepMind, or Alphabet Inc. Any references to Gemini or Google products denote third-party tools used or evaluated; all trademarks belong to their respective owners.
+```bibtex
+@software{endres2026engram,
+  author       = {Jordan D. Endres},
+  title        = {Engram: Local-First Working-Memory Scratchpad and Privacy-Gated MCP Companion},
+  year         = {2026},
+  month        = dec,
+  version      = {1.0.1},
+  publisher    = {Zenodo},
+  doi          = {10.5281/zenodo.25025933},
+  url          = {https://doi.org/10.5281/zenodo.25025933}
+}
+```
 
-## License
+</details>
 
-MIT License — see [LICENSE](LICENSE).
+## Licensing & Attribution
+
+- **License:** **MIT License** — see [`LICENSE`](LICENSE).
+- **Author:** Jordan D. Endres — Independent Researcher ([jordanendres.com](https://jordanendres.com) · [ORCID `0009-0007-1081-324X`](https://orcid.org/0009-0007-1081-324X) · [jdendres93@gmail.com](mailto:jdendres93@gmail.com)).
+
+*AI Assistance Disclosure:* Architecture scaffolding, Rust/Tauri/TypeScript implementation, and test suites are developed with AI assistance (Gemini 4 Neon xHigh); all privacy invariants, builds, and verification suites are independently machine-verified and human-reviewed.
+
+*Affiliation Disclaimer:* This work is independent research by Jordan D. Endres and is not affiliated with, endorsed by, sponsored by, or officially connected to Google LLC, Google DeepMind, or Alphabet Inc. Any references to Gemini or Google products denote third-party tools used or evaluated; all trademarks belong to their respective owners.
